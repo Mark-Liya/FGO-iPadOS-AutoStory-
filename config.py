@@ -1,0 +1,101 @@
+"""
+FGO iPad 全自动推剧情脚本配置文件
+已针对 iPad Pro 11" (2388x1668) 上下约 9.7% 的蓝色边框做 16:9 游戏视口坐标校准。
+"""
+
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATE_DIR = BASE_DIR / "templates"
+DEBUG_DIR = BASE_DIR / "debug_shots"
+
+# ================= WDA 连接配置 =================
+WDA_URL = "http://127.0.0.1:8100"
+WDA_TIMEOUT = 10.0
+
+# ================= 主循环与识别配置 =================
+LOOP_INTERVAL = 0.8            # 每轮状态检测间隔（秒）
+MATCH_THRESHOLD = 0.75         # 常规按钮 OpenCV 模板匹配阈值
+MAP_ARROW_THRESHOLD = 0.65     # 地图“下一个”标记阈值（背景多变，适当放宽）
+SKIP_THRESHOLD = 0.68          # 半透明“跳过”按钮阈值
+SAVE_DEBUG_ON_UNKNOWN = False  # 未知画面时是否保存调试截图
+
+# ================= 推剧情安全保护配置 =================
+AUTO_EAT_APPLE = False         # AP 不足时是否自动吃苹果（默认关闭，更安全）
+APPLE_TYPE = "silver"          # "golden" / "silver" / "bronze"
+MAX_TURNS_PER_BATTLE = 25      # 单场战斗超过该回合数则暂停并提醒人工介入
+STOP_ON_DEFEAT = True          # 检测到团灭/撤退界面时立即停止脚本
+CLICK_JITTER_PX = 5            # 点击坐标随机微调像素范围
+
+# ================= iPad 16:9 视口坐标换算 =================
+# iPad Pro 11" (2388x1668) 中 FGO 有效画面位于 y = 9.7% ~ 90.3% 之间
+VP_Y_TOP = 0.097
+VP_Y_HEIGHT = 0.806
+
+
+def vp(x: float, y_16_9: float) -> tuple[float, float]:
+    """将标准 16:9 游戏内归一化坐标换算为 iPad 全屏归一化坐标。"""
+    return (x, round(VP_Y_TOP + y_16_9 * VP_Y_HEIGHT, 4))
+
+
+# ================= 战斗策略配置 =================
+USE_SKILLS = True          # 是否开启血量触发式自动放技能（改 False 可完全关闭）
+SKILL_HP_TRIGGER = 0.70    # 任意存活从者血量低于该比例（默认 70%）时才放技能；高血量直接平A速推
+MAX_SKILLS_PER_TURN = 2    # 触发时单回合最多释放几个可用技能（按需调大或调小）
+
+# 己方 3 名从者血条的归一化采样位置 (x1, x2, y)（已按 iPad Pro 11" 实测精准校准）
+SERVANT_HP_BARS = [
+    (0.1256, 0.2295, 0.820),  # 1号位从者血条
+    (0.3740, 0.4779, 0.820),  # 2号位从者血条
+    (0.6223, 0.7261, 0.820),  # 3号位从者血条
+]
+
+# 己方 3 名从者的 9 个技能按钮中心点（已按 iPad Pro 11" 实测截图精准校准）
+SKILL_POSITIONS = [
+    # 1号位从者 技能1/2/3
+    (0.056, 0.745), (0.124, 0.745), (0.192, 0.745),
+    # 2号位从者 技能1/2/3
+    (0.305, 0.745), (0.373, 0.745), (0.442, 0.745),
+    # 3号位从者 技能1/2/3
+    (0.553, 0.745), (0.622, 0.745), (0.690, 0.745),
+]
+
+# 释放单体指向性技能时的默认目标（2号位主攻手）
+DEFAULT_SKILL_TARGET_POS = vp(0.50, 0.60)
+
+# 宝具卡中心点（1/2/3 号位）
+NP_CARD_POSITIONS = [
+    vp(0.32, 0.28),
+    vp(0.50, 0.28),
+    vp(0.68, 0.28),
+]
+
+# 5 张普通指令卡的中心点
+COMMAND_CARD_POSITIONS = [
+    vp(0.11, 0.72),
+    vp(0.30, 0.72),
+    vp(0.50, 0.72),
+    vp(0.70, 0.72),
+    vp(0.89, 0.72),
+]
+
+# 选卡颜色优先级（数值越大越优先）：红卡 > 蓝卡 > 绿卡
+CARD_COLOR_PRIORITY = {
+    "buster": 3,   # 红卡
+    "arts": 2,     # 蓝卡
+    "quick": 1,    # 绿卡
+    "unknown": 0,
+}
+
+# ================= 常用固定位置（已换算到 iPad 视口） =================
+POS_ATTACK_BTN = vp(0.88, 0.83)       # 战斗右下角 Attack 按钮
+POS_SKIP_BTN = vp(0.93, 0.08)         # 剧情右上角 跳过 按钮
+POS_SKIP_CONFIRM = vp(0.66, 0.77)     # 跳过弹窗“是”
+POS_DIALOGUE_CHOICE = vp(0.50, 0.52)  # 剧情强制二选一选项区
+POS_SUPPORT_FIRST = vp(0.50, 0.35)    # 助战列表第一项
+POS_START_QUEST = vp(0.91, 0.90)      # 编队右下角“开始任务”
+POS_QUEST_FIRST = vp(0.73, 0.26)      # 点开城镇后右侧第一栏主线关卡
+POS_EMPTY_SAFE = vp(0.50, 0.16)       # 结算/跳过对话的安全空白点击区
+
+# 点击“下一个”标记下方多少比例的高度来命中城镇图标
+MAP_TOWN_OFFSET_Y = 0.14

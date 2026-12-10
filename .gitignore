@@ -1,0 +1,23 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Personal runtime screenshots & local overrides
+debug_shots/
+local_config.py
+.env
+
+# Third-party binaries / signed packages (download per README)
+go-ios/
+*.ipa
+*.zip
+*.exe
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
