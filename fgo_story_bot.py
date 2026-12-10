@@ -193,8 +193,22 @@ class FGOStoryBot:
             self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[idx])
             time.sleep(0.48)
 
+        # 兜底检查：若 0.8s 后仍停在选卡界面（例如某张宝具未触发导致只选了 2 张），自动补点一张未选的底卡
+        time.sleep(0.8)
+        check_img = self.wda.screenshot()
+        if self.matcher.find(check_img, "card_back", config.MATCH_THRESHOLD, roi_norm=(0.80, 0.75, 1.0, 1.0)):
+            remaining = [i for i in range(len(config.COMMAND_CARD_POSITIONS)) if i not in chosen_indices]
+            for extra_idx in remaining:
+                self.log(f"选卡尚未满 3 张 -> 自动补点底卡 #{extra_idx + 1}")
+                self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[extra_idx])
+                time.sleep(0.5)
+                if not self.matcher.find(
+                    self.wda.screenshot(), "card_back", config.MATCH_THRESHOLD, roi_norm=(0.80, 0.75, 1.0, 1.0)
+                ):
+                    break
+
         # 等待本回合攻击动画播放
-        time.sleep(3.5)
+        time.sleep(3.0)
 
     def step(self) -> bool:
         """执行单步状态检测与操作。返回 False 表示应停止主循环。"""

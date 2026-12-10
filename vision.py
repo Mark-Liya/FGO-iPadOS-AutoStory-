@@ -250,14 +250,28 @@ def detect_ready_np_cards(
     np_bars: Optional[List[Tuple[float, float, float]]] = None,
 ) -> List[Tuple[int, str, Tuple[float, float]]]:
     """
-    结合底部 3 名从者的实际宝具充能条（NP >= 96% 才视为满充能）来判断上方宝具卡是否真正就绪，
-    彻底避免绿色树林/特效横幅等战斗背景误判为就绪宝具。
+    结合底部 3 名从者的实际宝具充能条判断上方宝具卡是否真正 100% 就绪：
+    1. 充能条必须 >= 99.5% 满（避免经典的 98% / 99% NP 误判为满充能）；
+    2. 充能条最右侧末端像素也必须亮起（99% 时最右端仍为暗色）。
     返回 [(slot_idx, color, norm_pos), ...]
     """
-    np_ratios = read_servant_hp_ratios(screen_bgr, np_bars) if np_bars else [0.0] * len(np_positions)
+    if not np_bars:
+        return []
+    h, w = screen_bgr.shape[:2]
+    np_ratios = read_servant_hp_ratios(screen_bgr, np_bars)
     ready: List[Tuple[int, str, Tuple[float, float]]] = []
     for idx, pos in enumerate(np_positions):
-        if idx >= len(np_ratios) or np_ratios[idx] < 0.96:
+        if idx >= len(np_ratios) or np_ratios[idx] < 0.995:
+            continue
+        # 额外检查 NP 条最右侧 6 像素是否确实亮起（100% 满充能时全条满亮）
+        _, x2_n, y_n = np_bars[idx]
+        x2 = int(w * x2_n)
+        y = int(h * y_n)
+        tip = screen_bgr[max(0, y - 2) : min(h, y + 3), max(0, x2 - 6) : x2]
+        if tip.size == 0:
+            continue
+        tip_hsv = cv2.cvtColor(tip, cv2.COLOR_BGR2HSV)
+        if float(((tip_hsv[:, :, 1] > 60) & (tip_hsv[:, :, 2] > 100)).mean()) < 0.6:
             continue
         color = classify_command_card_color(screen_bgr, pos)
         ready.append((idx, color, pos))
