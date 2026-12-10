@@ -17,7 +17,15 @@ from typing import List, Tuple
 import cv2
 
 import config
-from vision import TemplateMatcher, classify_command_card_color, is_skill_ready, read_servant_hp_ratios
+from vision import (
+    TemplateMatcher,
+    choose_best_card_plan,
+    classify_command_card_color,
+    cluster_cards_by_servant,
+    detect_ready_np_cards,
+    is_skill_ready,
+    read_servant_hp_ratios,
+)
 from wda_client import WDAClient
 
 
@@ -163,26 +171,27 @@ class FGOStoryBot:
             self.wda.tap_norm(*config.POS_ATTACK_BTN)
         time.sleep(1.2)
 
-        # 3. 截屏识别指令卡颜色，优先按宝具 + 红 > 蓝 > 绿 选满 3 张
+        # 3. 截屏识别上方就绪宝具（基于底部真实 NP 充能条 >= 96%）+ 底部 5 张指令卡颜色与所属从者
         card_screen = self.wda.screenshot()
-        self.log("尝试释放已就绪的宝具卡...")
-        for np_pos in config.NP_CARD_POSITIONS:
-            self.wda.tap_norm(*np_pos)
-            time.sleep(0.22)
+        ready_nps = detect_ready_np_cards(card_screen, config.NP_CARD_POSITIONS, config.SERVANT_NP_BARS)
+        ready_np_colors = [c for _, c, _ in ready_nps]
+        if ready_nps:
+            self.log("检测到已就绪宝具: " + ", ".join(f"NP#{i+1}({c})" for i, c, _ in ready_nps))
+            for _, _, np_pos in ready_nps[:3]:
+                self.wda.tap_norm(*np_pos)
+                time.sleep(0.45)
 
-        scored_cards: List[Tuple[int, int, str, Tuple[float, float]]] = []
-        for idx, pos in enumerate(config.COMMAND_CARD_POSITIONS):
-            color = classify_command_card_color(card_screen, pos)
-            prio = config.CARD_COLOR_PRIORITY.get(color, 0)
-            scored_cards.append((prio, idx, color, pos))
+        bottom_colors = [classify_command_card_color(card_screen, pos) for pos in config.COMMAND_CARD_POSITIONS]
+        bottom_groups = cluster_cards_by_servant(card_screen, config.COMMAND_CARD_POSITIONS)
+        chosen_indices, plan_tag = choose_best_card_plan(bottom_colors, bottom_groups, ready_np_colors)
 
-        # 按优先级降序排列
-        scored_cards.sort(key=lambda x: (-x[0], x[1]))
-        chosen = scored_cards[:3]
-        self.log("选定指令卡: " + ", ".join(f"#{c[1]+1}({c[2]})" for c in chosen))
-        for _, _, _, pos in chosen:
-            self.wda.tap_norm(*pos)
-            time.sleep(0.28)
+        self.log(
+            f"底部卡色: {bottom_colors} | 策略 [{plan_tag}] -> 出牌: "
+            + ", ".join(f"#{i+1}({bottom_colors[i]})" for i in chosen_indices)
+        )
+        for idx in chosen_indices:
+            self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[idx])
+            time.sleep(0.48)
 
         # 等待本回合攻击动画播放
         time.sleep(3.5)
@@ -225,8 +234,8 @@ class FGOStoryBot:
             self._tap_match(m_skip_yes, 1.0)
             return True
 
-        # 3. 剧情界面右上角 SKIP 按钮（半透明背景，使用专用阈值）
-        m_skip = self.matcher.find(screen, "skip", config.SKIP_THRESHOLD, roi_norm=(0.70, 0.05, 1.0, 0.30))
+        # 3. 剧情界面右上角 SKIP 按钮（纯白笔画抗背景干扰匹配）
+        m_skip = self.matcher.find_skip_button(screen, "skip", threshold=0.62)
         if m_skip:
             self.unknown_streak = 0
             self.in_battle = False
@@ -239,6 +248,16 @@ class FGOStoryBot:
             self.unknown_streak = 0
             self.in_battle = True
             self._do_battle_turn(screen)
+            return True
+
+        # 4.5 选卡界面兜底（如果选卡漏点导致卡在指令卡界面，点右下角“◀返回”重置回 Attack 界面重选）
+        m_back = self.matcher.find(screen, "card_back", th, roi_norm=(0.80, 0.75, 1.0, 1.0))
+        if m_back:
+            self.unknown_streak = 0
+            self.in_battle = True
+            self.log("检测到滞留在指令卡选择界面 -> 点击“返回”重新选卡")
+            self.wda.tap_px(*m_back.center_px)
+            time.sleep(1.0)
             return True
 
         # 5. 编队确认界面（“开始任务”按钮）
@@ -265,10 +284,10 @@ class FGOStoryBot:
                 time.sleep(1.2)
             return True
 
-        # 7. 结算 / 羁绊 / 战利品 / 下一步 / 关闭弹窗按钮（若残留技能确认框则先点“决定”）
+        # 7. 结算 / 羁绊 / 战利品 / 好友申请结束 / 误触从者详情返回 / 关闭弹窗按钮
         m_next = self.matcher.find_any(
             screen,
-            ["skill_confirm", "battle_next", "battle_result", "confirm_yes", "close_btn"],
+            ["skill_confirm", "battle_next", "friend_end", "profile_close", "battle_result", "confirm_yes", "close_btn"],
             threshold=th,
         )
         if m_next:
@@ -279,12 +298,14 @@ class FGOStoryBot:
             self._tap_match(m_next, 0.8)
             return True
 
-        # 8. 地图主线节点（检测到“下一个”后，点击其正下方的城镇，再点右侧弹出的第一关）
-        m_map = self.matcher.find_any(
-            screen,
-            ["map_arrow", "map_main", "map_new", "quest_section"],
-            threshold=config.MAP_ARROW_THRESHOLD,
-        )
+        # 8. 地图主线节点（使用抗背景干扰的金字多尺度匹配定位“下一个”，再点正下方城镇与右侧第一关）
+        m_map = self.matcher.find_map_arrow(screen, "map_arrow", threshold=config.MAP_ARROW_THRESHOLD)
+        if not m_map:
+            m_map = self.matcher.find_any(
+                screen,
+                ["map_main", "map_new", "quest_section"],
+                threshold=config.MAP_ARROW_THRESHOLD,
+            )
         if m_map:
             self.unknown_streak = 0
             self.turn_counter = 0
@@ -297,7 +318,7 @@ class FGOStoryBot:
                 time.sleep(1.2)
                 # 检查右侧关卡列表是否已弹出（若“下一个”消失，则点击右侧第一栏主线关卡）
                 after = self.wda.screenshot()
-                if not self.matcher.find(after, "map_arrow", config.MAP_ARROW_THRESHOLD):
+                if not self.matcher.find_map_arrow(after, "map_arrow", threshold=config.MAP_ARROW_THRESHOLD):
                     self.log("检测到城镇关卡列表已展开 -> 点击右侧第一栏主线关卡")
                     self.wda.tap_norm(*config.POS_QUEST_FIRST)
                     time.sleep(1.5)
