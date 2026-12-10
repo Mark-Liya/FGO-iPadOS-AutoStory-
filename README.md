@@ -67,6 +67,9 @@ python -m venv .venv
 双击 `4_run_bot.bat` 即可开始运行，按 `Ctrl + C` 随时安全停止。
 
 ---
+## 致谢 (Acknowledgements)
+
+本项目由 [Mark-Liya](https://github.com/Mark-Liya) 与 **Antigravity (Google DeepMind AI Assistant)** 协作开发完成。
 
 ## 自定义配置（`config.py`）
 
