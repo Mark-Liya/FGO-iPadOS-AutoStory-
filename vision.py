@@ -347,17 +347,19 @@ def read_servant_np_percents_ocr(
     h, w = screen_bgr.shape[:2]
     values: List[Optional[int]] = []
     for x1_n, x2_n, y_n in np_bars:
-        # NP 数字（如 "98%" / "100%"）紧贴在 NP 条右半段上方
-        x1 = max(0, int(w * (x1_n + (x2_n - x1_n) * 0.42)))
-        x2 = min(w, int(w * (x2_n + 0.015)))
-        y1 = max(0, int(h * (y_n - 0.032)))
+        # NP 数字（如 "98%" / "100%" / "147%"）紧贴在 NP 条右半段上方
+        x1 = max(0, int(w * (x1_n + (x2_n - x1_n) * 0.35)))
+        x2 = min(w, int(w * (x2_n + 0.020)))
+        y1 = max(0, int(h * (y_n - 0.036)))
         y2 = min(h, int(h * (y_n + 0.008)))
         crop = screen_bgr[y1:y2, x1:x2]
         if crop.size == 0:
             values.append(None)
             continue
+        # 给小裁剪图加 24px 黑边，大幅提升 RapidOCR 检测器对短数字（如 "100%"）的召回率
+        padded = cv2.copyMakeBorder(crop, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=(0, 0, 0))
         try:
-            res, _ = ocr_engine(crop)
+            res, _ = ocr_engine(padded)
             found: Optional[int] = None
             for _, text, _ in (res or []):
                 # FGO 的 NP 百分比恒为整数（如 147%），OCR 偶发把噪点误识别为小数点（如 "14.7%"），直接去掉非数字字符还原整数
@@ -401,7 +403,7 @@ def detect_ready_np_cards(
             continue
         color = classify_command_card_color(card_screen_bgr, pos)
         ready.append((idx, color, pos))
-    return ready
+    return ready, ocr_vals
 
 
 def cluster_cards_by_servant(

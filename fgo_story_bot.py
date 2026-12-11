@@ -171,18 +171,19 @@ class FGOStoryBot:
             self.wda.tap_norm(*config.POS_ATTACK_BTN)
         time.sleep(1.2)
 
-        # 3. 截屏识别上方就绪宝具（在无遮挡的 Attack 画面上用 OCR 读真实 NP 百分比 >= 100% + 满条兜底）
+        # 3. 截屏识别上方就绪宝具（最高优先级：只要任一从者 NP >= 100% 就必定先放宝具，再选剩余底卡凑连携）
         card_screen = self.wda.screenshot()
-        ready_nps = detect_ready_np_cards(
+        ready_nps, np_ocr_vals = detect_ready_np_cards(
             screen,
             card_screen,
             config.NP_CARD_POSITIONS,
             config.SERVANT_NP_BARS,
             ocr_engine=self.matcher.get_ocr_engine(),
         )
+        self.log("己方 NP 读数: " + " / ".join(f"{v}%" if v is not None else "未读出" for v in np_ocr_vals))
         ready_np_colors = [c for _, c, _ in ready_nps]
         if ready_nps:
-            self.log("检测到已就绪宝具: " + ", ".join(f"NP#{i+1}({c})" for i, c, _ in ready_nps))
+            self.log("【优先释放宝具】检测到已就绪宝具: " + ", ".join(f"NP#{i+1}({c})" for i, c, _ in ready_nps))
             for _, _, np_pos in ready_nps[:3]:
                 self.wda.tap_norm(*np_pos)
                 time.sleep(0.45)
@@ -344,7 +345,8 @@ class FGOStoryBot:
                 # 区分“管理室主界面特异点列表（左上角有 ◀通知）”与“特异点内部地图”
                 is_lobby = bool(self.matcher.find(screen, "lobby_notice", th, roi_norm=(0.0, 0.08, 0.20, 0.25)))
                 if is_lobby:
-                    target_x = max(10, cx - int(screen.shape[1] * 0.12))
+                    # 主界面所有特异点横幅水平范围固定在 x = 51%~94%（偶/奇数章徽章在左右交替），直接点横幅水平正中 x = 73%
+                    target_x = int(screen.shape[1] * 0.73)
                     target_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * 0.09))
                     self.log(f"命中主界面特异点 [下一个] (score={m_map.score:.2f}) -> 点击当前章节横幅 ({target_x}, {target_y})")
                     self.wda.tap_px(target_x, target_y)
