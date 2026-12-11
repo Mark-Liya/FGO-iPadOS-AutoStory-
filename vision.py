@@ -105,14 +105,21 @@ class TemplateMatcher:
         threshold: float = 0.65,
     ) -> Optional[MatchResult]:
         """
-        专门用于地图上金黄色“下一个”标记的多尺度、抗背景干扰匹配：
-        只提取金橙色笔画特征（H: 14~28, S>=120, V>=140），完全忽略背后草地/山地/沙漠/雪地等地图背景差异，
-        并支持地图缩放（0.75x ~ 1.08x）。
+        专门用于地图上金黄色“下一个”标记的双通道抗背景匹配：
+        1. 通道 A（原图 RGB 匹配，阈值 >= 0.72）：对金黄羊皮纸地图（如第二特异点罗马）、草地等高对比度场景极准；
+        2. 通道 B（纯金橙色笔画多尺度匹配）：对深褐山地/海洋/夜景等暗背景（原图 RGB 降分）场景极准。
+        双通道互补，覆盖全部特异点地图背景并支持地图缩放（0.75x ~ 1.08x）。
         """
         tpl = self.templates.get(name)
         if tpl is None:
             return None
 
+        # 通道 A：先在有效地图区域做常规 RGB 匹配（极快，且在罗马羊皮纸等金黄地图上可达 0.86+）
+        rgb_hit = self.find(screen_bgr, name, threshold=max(threshold, 0.72), roi_norm=(0.0, 0.095, 1.0, 0.82))
+        if rgb_hit is not None:
+            return rgb_hit
+
+        # 通道 B：暗背景/变色背景回退到金橙色笔画多尺度匹配
         def _gold_map(bgr: np.ndarray) -> np.ndarray:
             hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
             m = (
@@ -162,6 +169,51 @@ class TemplateMatcher:
 
         if best_res and best_res.score >= threshold:
             return best_res
+
+        # 通道 C（终极兜底）：若已安装 rapidocr-onnxruntime，直接识字定位“下一个”（完全无视任何地图背景）
+        return self._find_text_ocr(screen_bgr, target_keywords=("下一个", "下一"), roi_norm=(0.0, 0.095, 1.0, 0.82), name=name)
+
+    def get_ocr_engine(self):
+        if not hasattr(self, "_ocr_engine"):
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+
+                self._ocr_engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            except Exception:
+                self._ocr_engine = None
+        return self._ocr_engine
+
+    def _find_text_ocr(
+        self,
+        screen_bgr: np.ndarray,
+        target_keywords: Tuple[str, ...],
+        roi_norm: Tuple[float, float, float, float],
+        name: str,
+    ) -> Optional[MatchResult]:
+        engine = self.get_ocr_engine()
+        if engine is None:
+            return None
+
+        sh, sw = screen_bgr.shape[:2]
+        x1, y1 = int(sw * roi_norm[0]), int(sh * roi_norm[1])
+        x2, y2 = int(sw * roi_norm[2]), int(sh * roi_norm[3])
+        roi = screen_bgr[y1:y2, x1:x2]
+        try:
+            res, _ = engine(roi)
+        except Exception:
+            return None
+        for box, text, score in (res or []):
+            if any(kw in text for kw in target_keywords):
+                xs = [int(p[0]) for p in box]
+                ys = [int(p[1]) for p in box]
+                bx, by = x1 + min(xs), y1 + min(ys)
+                bw, bh = max(xs) - min(xs), max(ys) - min(ys)
+                return MatchResult(
+                    name=name,
+                    score=float(score),
+                    center_px=(bx + bw // 2, by + bh // 2),
+                    bbox=(bx, by, bw, bh),
+                )
         return None
 
     def find_skip_button(
@@ -244,36 +296,109 @@ def classify_command_card_color(screen_bgr: np.ndarray, norm_pos: Tuple[float, f
     return best_color if best_cnt >= 15 else "unknown"
 
 
-def detect_ready_np_cards(
+def is_np_bar_full(
     screen_bgr: np.ndarray,
+    bar: Tuple[float, float, float],
+) -> bool:
+    """
+    判断单个从者的底部 NP 充能条是否真正达到 100%+ 满充能：
+    - 兼容 100% 满充能时的金黄/亮白闪烁（低饱和高亮度 V >= 185 同样计入满亮，修复之前 S>75 误杀亮白满充能的问题）；
+    - 同时兼容 200%/300% 满充能的蓝/青色条；
+    - 要求 >= 99.0% 满亮且最右侧末端 3px 也必须亮起（V >= 145），精准排除 98%/99% 未满充能。
+    """
+    h, w = screen_bgr.shape[:2]
+    x1_n, x2_n, y_n = bar
+    x1 = int(w * x1_n) + 1
+    x2 = int(w * x2_n) - 1
+    y = int(h * y_n)
+    if x2 <= x1 + 10:
+        return False
+
+    strip = screen_bgr[max(0, y - 2) : min(h, y + 3), x1:x2]
+    if strip.size == 0:
+        return False
+    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+
+    # 整条高亮覆盖率 >= 99%（同时兼容 100% 金黄/亮白闪烁 和 200% 青蓝满充能）
+    filled_cols = (((hsv[:, :, 1] > 55) & (hsv[:, :, 2] > 100)) | (hsv[:, :, 2] >= 185)).mean(axis=0) > 0.5
+    if float(filled_cols.mean()) < 0.99:
+        return False
+
+    # 最右侧 3px 末端也必须亮起（98%/99% NP 最右端为暗灰）
+    tip = hsv[:, -3:]
+    return float(tip[:, :, 2].mean()) >= 145.0
+
+
+def read_servant_np_percents_ocr(
+    screen_bgr: np.ndarray,
+    np_bars: List[Tuple[float, float, float]],
+    ocr_engine=None,
+) -> List[Optional[int]]:
+    """
+    使用轻量 RapidOCR 读取底部 3 个从者的 NP 百分比数字（如 100% / 128% / 200%）。
+    采样框位于每条 NP 条右上方数字位置，完全无视角色更换与满充能闪烁颜色。
+    """
+    import re
+
+    if ocr_engine is None:
+        return [None] * len(np_bars)
+
+    h, w = screen_bgr.shape[:2]
+    values: List[Optional[int]] = []
+    for x1_n, x2_n, y_n in np_bars:
+        # NP 数字（如 "98%" / "100%"）紧贴在 NP 条右半段上方
+        x1 = max(0, int(w * (x1_n + (x2_n - x1_n) * 0.42)))
+        x2 = min(w, int(w * (x2_n + 0.015)))
+        y1 = max(0, int(h * (y_n - 0.032)))
+        y2 = min(h, int(h * (y_n + 0.008)))
+        crop = screen_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            values.append(None)
+            continue
+        try:
+            res, _ = ocr_engine(crop)
+            found: Optional[int] = None
+            for _, text, _ in (res or []):
+                # FGO 的 NP 百分比恒为整数（如 147%），OCR 偶发把噪点误识别为小数点（如 "14.7%"），直接去掉非数字字符还原整数
+                digits = re.sub(r"\D", "", text)
+                if digits:
+                    val = int(digits[:3])
+                    if 0 <= val <= 300:
+                        found = val
+                        break
+            values.append(found)
+        except Exception:
+            values.append(None)
+    return values
+
+
+def detect_ready_np_cards(
+    attack_screen_bgr: np.ndarray,
+    card_screen_bgr: np.ndarray,
     np_positions: List[Tuple[float, float]],
     np_bars: Optional[List[Tuple[float, float, float]]] = None,
+    ocr_engine=None,
 ) -> List[Tuple[int, str, Tuple[float, float]]]:
     """
-    结合底部 3 名从者的实际宝具充能条判断上方宝具卡是否真正 100% 就绪：
-    1. 充能条必须 >= 99.5% 满（避免经典的 98% / 99% NP 误判为满充能）；
-    2. 充能条最右侧末端像素也必须亮起（99% 时最右端仍为暗色）。
+    在完全无遮挡的 Attack 主战斗界面上，结合“NP 充能条满亮 + RapidOCR 读出 >= 100%”双重判断
+    上方宝具卡是否真正就绪；再从选卡界面读取对应宝具卡色。
     返回 [(slot_idx, color, norm_pos), ...]
     """
     if not np_bars:
         return []
-    h, w = screen_bgr.shape[:2]
-    np_ratios = read_servant_hp_ratios(screen_bgr, np_bars)
+    ocr_vals = read_servant_np_percents_ocr(attack_screen_bgr, np_bars, ocr_engine=ocr_engine)
     ready: List[Tuple[int, str, Tuple[float, float]]] = []
     for idx, pos in enumerate(np_positions):
-        if idx >= len(np_ratios) or np_ratios[idx] < 0.995:
+        if idx >= len(np_bars):
             continue
-        # 额外检查 NP 条最右侧 6 像素是否确实亮起（100% 满充能时全条满亮）
-        _, x2_n, y_n = np_bars[idx]
-        x2 = int(w * x2_n)
-        y = int(h * y_n)
-        tip = screen_bgr[max(0, y - 2) : min(h, y + 3), max(0, x2 - 6) : x2]
-        if tip.size == 0:
+        ocr_v = ocr_vals[idx] if idx < len(ocr_vals) else None
+        if ocr_v is not None:
+            is_ready = ocr_v >= 100
+        else:
+            is_ready = is_np_bar_full(attack_screen_bgr, np_bars[idx])
+        if not is_ready:
             continue
-        tip_hsv = cv2.cvtColor(tip, cv2.COLOR_BGR2HSV)
-        if float(((tip_hsv[:, :, 1] > 60) & (tip_hsv[:, :, 2] > 100)).mean()) < 0.6:
-            continue
-        color = classify_command_card_color(screen_bgr, pos)
+        color = classify_command_card_color(card_screen_bgr, pos)
         ready.append((idx, color, pos))
     return ready
 

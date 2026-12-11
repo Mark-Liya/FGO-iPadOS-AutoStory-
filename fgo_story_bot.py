@@ -171,9 +171,15 @@ class FGOStoryBot:
             self.wda.tap_norm(*config.POS_ATTACK_BTN)
         time.sleep(1.2)
 
-        # 3. 截屏识别上方就绪宝具（基于底部真实 NP 充能条 >= 96%）+ 底部 5 张指令卡颜色与所属从者
+        # 3. 截屏识别上方就绪宝具（在无遮挡的 Attack 画面上用 OCR 读真实 NP 百分比 >= 100% + 满条兜底）
         card_screen = self.wda.screenshot()
-        ready_nps = detect_ready_np_cards(card_screen, config.NP_CARD_POSITIONS, config.SERVANT_NP_BARS)
+        ready_nps = detect_ready_np_cards(
+            screen,
+            card_screen,
+            config.NP_CARD_POSITIONS,
+            config.SERVANT_NP_BARS,
+            ocr_engine=self.matcher.get_ocr_engine(),
+        )
         ready_np_colors = [c for _, c, _ in ready_nps]
         if ready_nps:
             self.log("检测到已就绪宝具: " + ", ".join(f"NP#{i+1}({c})" for i, c, _ in ready_nps))
@@ -312,7 +318,16 @@ class FGOStoryBot:
             self._tap_match(m_next, 0.8)
             return True
 
-        # 8. 地图主线节点（使用抗背景干扰的金字多尺度匹配定位“下一个”，再点正下方城镇与右侧第一关）
+        # 8. 右侧主线关卡卡片（必须在地图 map_arrow 之前检测！因为主线卡片上也有“下一个”，先点它直接进本）
+        m_mq = self.matcher.find(screen, "main_quest_card", th, roi_norm=(0.45, 0.15, 1.0, 0.85))
+        if m_mq:
+            self.unknown_streak = 0
+            self.turn_counter = 0
+            self.in_battle = False
+            self._tap_match(m_mq, 1.5)
+            return True
+
+        # 8.5 地图主线节点（三通道：RGB -> 金橙笔画多尺度 -> RapidOCR 识字，定位“下一个”并点击下方城镇）
         m_map = self.matcher.find_map_arrow(screen, "map_arrow", threshold=config.MAP_ARROW_THRESHOLD)
         if not m_map:
             m_map = self.matcher.find_any(
@@ -326,16 +341,18 @@ class FGOStoryBot:
             self.in_battle = False
             cx, cy = m_map.center_px
             if m_map.name == "map_arrow":
-                town_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * config.MAP_TOWN_OFFSET_Y))
-                self.log(f"命中地图 [下一个] (score={m_map.score:.2f}) -> 点击下方城镇 ({cx}, {town_y})")
-                self.wda.tap_px(cx, town_y)
-                time.sleep(1.2)
-                # 检查右侧关卡列表是否已弹出（若“下一个”消失，则点击右侧第一栏主线关卡）
-                after = self.wda.screenshot()
-                if not self.matcher.find_map_arrow(after, "map_arrow", threshold=config.MAP_ARROW_THRESHOLD):
-                    self.log("检测到城镇关卡列表已展开 -> 点击右侧第一栏主线关卡")
-                    self.wda.tap_norm(*config.POS_QUEST_FIRST)
-                    time.sleep(1.5)
+                # 区分“管理室主界面特异点列表（左上角有 ◀通知）”与“特异点内部地图”
+                is_lobby = bool(self.matcher.find(screen, "lobby_notice", th, roi_norm=(0.0, 0.08, 0.20, 0.25)))
+                if is_lobby:
+                    target_x = max(10, cx - int(screen.shape[1] * 0.12))
+                    target_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * 0.09))
+                    self.log(f"命中主界面特异点 [下一个] (score={m_map.score:.2f}) -> 点击当前章节横幅 ({target_x}, {target_y})")
+                    self.wda.tap_px(target_x, target_y)
+                else:
+                    town_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * config.MAP_TOWN_OFFSET_Y))
+                    self.log(f"命中地图 [下一个] (score={m_map.score:.2f}) -> 点击下方城镇 ({cx}, {town_y})")
+                    self.wda.tap_px(cx, town_y)
+                time.sleep(1.3)
             else:
                 self._tap_match(m_map, 1.2)
             return True
