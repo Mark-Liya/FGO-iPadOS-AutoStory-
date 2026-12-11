@@ -251,17 +251,18 @@ class TemplateMatcher:
         res[lm < 0.03] = 0.0
 
         _, val, _, loc = cv2.minMaxLoc(res)
-        if val < threshold:
-            return None
+        if val >= threshold:
+            bx = x1 + loc[0]
+            by = y1 + loc[1]
+            return MatchResult(
+                name=name,
+                score=float(val),
+                center_px=(bx + tw // 2, by + th // 2),
+                bbox=(bx, by, tw, th),
+            )
 
-        bx = x1 + loc[0]
-        by = y1 + loc[1]
-        return MatchResult(
-            name=name,
-            score=float(val),
-            center_px=(bx + tw // 2, by + th // 2),
-            bbox=(bx, by, tw, th),
-        )
+        # 兜底：遇到纯白/高亮背景（如白天云层、白光闪屏）导致纯白笔画对比度下降时，直接用 RapidOCR 识字找右上角“跳过”
+        return self._find_text_ocr(screen_bgr, target_keywords=("跳过",), roi_norm=(0.80, 0.08, 1.0, 0.26), name=name)
 
 
 def classify_command_card_color(screen_bgr: np.ndarray, norm_pos: Tuple[float, float]) -> str:
