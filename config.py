@@ -7,6 +7,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / "templates"
+DEFENSIVE_SKILL_DIR = TEMPLATE_DIR / "defensive_skills"
 DEBUG_DIR = BASE_DIR / "debug_shots"
 
 # ================= WDA 连接配置 =================
@@ -39,9 +40,11 @@ def vp(x: float, y_16_9: float) -> tuple[float, float]:
 
 
 # ================= 战斗策略配置 =================
-USE_SKILLS = True          # 是否开启血量触发式自动放技能（改 False 可完全关闭）
-SKILL_HP_TRIGGER = 0.70    # 任意存活从者血量低于该比例（默认 70%）时才放技能；高血量直接平A速推
-MAX_SKILLS_PER_TURN = 2    # 触发时单回合最多释放几个可用技能（按需调大或调小）
+USE_SKILLS = True              # 是否开启智能自动放技能（改 False 可完全关闭）
+SKILL_HP_TRIGGER = 0.70        # 任意存活从者血量低于该比例（默认 70%）时，解锁治疗/解弱/盾牌/回避/无敌等保命技能
+MAX_SKILLS_PER_TURN = 9        # 单回合放技能数量上限（9 表示不限制，非重复技能全放；CD 好了或换后备上场会自动继续放）
+SKILL_DUP_SIMILARITY = 0.90    # 技能图标余弦相似度 >= 该值视为重复技能（同回合只放第 1 个）
+DEFENSIVE_SKILL_THRESHOLD = 0.78  # 匹配 templates/defensive_skills/ 保命类技能图标的阈值
 
 # 己方 3 名从者血条的归一化采样位置 (x1, x2, y)（已按 iPad Pro 11" 实测精准校准）
 SERVANT_HP_BARS = [

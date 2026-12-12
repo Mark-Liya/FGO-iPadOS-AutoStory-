@@ -44,7 +44,7 @@ def main() -> None:
         print(f"  - {k:<15} [{exists}] : {desc}")
 
     while True:
-        print("\n把 iPad 切到对应游戏画面后，输入模板名称（输入 q 退出）：")
+        print("\n把 iPad 切到对应游戏画面后，输入模板名称（加前缀 def/ 可存为残血保命技能图标，如 def/heal、def/shield；输入 q 退出）：")
         name = input("> ").strip().lstrip("- ").strip()
         if not name or name.lower() == "q":
             break
@@ -68,7 +68,11 @@ def main() -> None:
         ox, oy = int(x / scale), int(y / scale)
         ow, oh = int(rw / scale), int(rh / scale)
         crop = img[oy : oy + oh, ox : ox + ow]
-        out_path = config.TEMPLATE_DIR / f"{name}.png"
+        if name.startswith("def/"):
+            config.DEFENSIVE_SKILL_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = config.DEFENSIVE_SKILL_DIR / f"{name[4:]}.png"
+        else:
+            out_path = config.TEMPLATE_DIR / f"{name}.png"
         cv2.imencode(".png", crop)[1].tofile(str(out_path))
         print(f"已保存模板: {out_path} ({ow}x{oh} px)")
 

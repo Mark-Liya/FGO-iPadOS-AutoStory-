@@ -19,11 +19,16 @@ import cv2
 import config
 from vision import (
     TemplateMatcher,
+    are_skill_icons_duplicate,
     choose_best_card_plan,
     classify_command_card_color,
     cluster_cards_by_servant,
     detect_ready_np_cards,
+    extract_skill_icon,
     is_skill_ready,
+    load_skill_icon_dir,
+    match_defensive_skill_icon,
+    pick_highest_level_support,
     read_servant_hp_ratios,
 )
 from wda_client import WDAClient
@@ -50,11 +55,12 @@ class FGOStoryBot:
             jitter_px=config.CLICK_JITTER_PX,
         )
         self.matcher = TemplateMatcher(config.TEMPLATE_DIR)
+        self.defensive_skill_icons = load_skill_icon_dir(config.DEFENSIVE_SKILL_DIR)
         self.turn_counter = 0
         self.unknown_streak = 0
         self.in_battle = False
         self._last_tpl_check = time.time()
-        self._last_tpl_count = len(self.matcher.templates)
+        self._last_tpl_count = len(self.matcher.templates) + len(self.defensive_skill_icons)
 
     def _maybe_reload_templates(self) -> None:
         now = time.time()
@@ -62,10 +68,16 @@ class FGOStoryBot:
             return
         self._last_tpl_check = now
         pngs = list(config.TEMPLATE_DIR.glob("*.png"))
-        if len(pngs) != self._last_tpl_count:
+        def_pngs = list(config.DEFENSIVE_SKILL_DIR.glob("*.png")) if config.DEFENSIVE_SKILL_DIR.exists() else []
+        total = len(pngs) + len(def_pngs)
+        if total != self._last_tpl_count:
             self.matcher.reload()
-            self._last_tpl_count = len(self.matcher.templates)
-            self.log(f"[热更新] 检测到新模板，已重新加载 ({self._last_tpl_count} 个): {list(self.matcher.templates.keys())}")
+            self.defensive_skill_icons = load_skill_icon_dir(config.DEFENSIVE_SKILL_DIR)
+            self._last_tpl_count = len(self.matcher.templates) + len(self.defensive_skill_icons)
+            self.log(
+                f"[热更新] 已重新加载模板 ({len(self.matcher.templates)} 常规, "
+                f"{len(self.defensive_skill_icons)} 保命技能)"
+            )
 
     def log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -93,49 +105,86 @@ class FGOStoryBot:
             time.sleep(0.4)
         return False, last_img
 
-    def _cast_ready_skills(self, screen):
-        """智能释放当前高亮可用（未锁、未冷却）的从者技能，受 MAX_SKILLS_PER_TURN 限制避免耗时过长。"""
+    def _cast_ready_skills(self, screen, allow_defensive: bool = False):
+        """
+        智能释放当前高亮可用（未锁、未冷却）的从者技能：
+        - 进攻/增益类技能：开场即放、CD 转好即放、换后备新从者上场后自动接着放；
+        - 同款重复技能（图标余弦相似度 >= SKILL_DUP_SIMILARITY）：本回合只放排在最前的第 1 个；
+        - 保命/治疗/弱体解除/盾牌/回避/无敌技能（匹配 templates/defensive_skills/）：仅当 allow_defensive=True（残血）时释放。
+        """
         cur_screen = screen
         cast_count = 0
+        cast_icons = []
         for idx, (rx, ry) in enumerate(config.SKILL_POSITIONS, start=1):
             if cast_count >= config.MAX_SKILLS_PER_TURN:
                 break
             if not is_skill_ready(cur_screen, (rx, ry)):
                 continue
 
-            self.log(f"检测到技能 #{idx} 可用 -> 释放 ({cast_count + 1}/{config.MAX_SKILLS_PER_TURN})")
+            icon = extract_skill_icon(cur_screen, (rx, ry))
+
+            # 1) 保命/治疗/解弱/盾牌/回避/无敌技能过滤：满血时不放，残血时解锁
+            def_hit = match_defensive_skill_icon(
+                icon,
+                self.defensive_skill_icons,
+                threshold=config.DEFENSIVE_SKILL_THRESHOLD,
+            )
+            if def_hit and not allow_defensive:
+                self.log(f"跳过保命/治疗技能 #{idx} [{def_hit}]（当前血量健康，残血再放）")
+                continue
+
+            # 2) 重复技能去重：与本回合已放技能图标高度相似时跳过，只放第一个
+            if any(
+                are_skill_icons_duplicate(icon, prev, sim_threshold=config.SKILL_DUP_SIMILARITY)
+                for prev in cast_icons
+            ):
+                self.log(f"跳过重复技能 #{idx}（与本回合已释放技能图标相同）")
+                continue
+
+            tag = f"保命[{def_hit}]" if def_hit else "进攻/增益"
+            self.log(f"检测到可用技能 #{idx} ({tag}) -> 释放")
             self.wda.tap_norm(rx, ry)
-            time.sleep(0.5)
+            time.sleep(0.75)
 
             sub = self.wda.screenshot()
-            # 1) 优先检查技能二次确认弹窗（“决定”按钮！必须先于 close_btn 检测，因为技能弹窗右上角也有 ×）
+            # 3) 优先检查技能二次确认弹窗（“决定”按钮！必须先于 close_btn 检测，因为技能弹窗右上角也有 ×）
             m_yes = self.matcher.find_any(sub, ["skill_confirm", "skip_confirm"], config.MATCH_THRESHOLD)
             if m_yes:
                 self.log(f"  检测到技能确认弹窗 [{m_yes.name}] -> 点击确认释放")
                 self.wda.tap_px(*m_yes.center_px)
-                time.sleep(0.5)
+                time.sleep(0.8)
                 sub = self.wda.screenshot()
             else:
-                # 2) 没有“决定”按钮但出现了 ×，说明误触了角色详情弹窗 -> 关闭并中止本回合放技能
+                # 4) 没有“决定”按钮但出现了 ×，说明误触了角色详情弹窗 -> 关闭并中止本回合放技能
                 m_close = self.matcher.find(sub, "close_btn", config.MATCH_THRESHOLD)
                 if m_close:
                     self.log("  检测到角色详情弹窗 -> 自动关闭")
                     self.wda.tap_px(*m_close.center_px)
-                    time.sleep(0.5)
+                    time.sleep(0.6)
                     break
 
-            # 3) 如果 Attack 按钮消失，可能是单体技能正在等“选择对象”，也可能是正在播技能动画
+            # 5) 仅当确实弹出静止的“选择技能对象”弹窗时才点默认目标（2号位）：
+            #    普通技能播动画期间画面在动且没有 × 按钮，绝不盲点屏幕中部的从者立绘！
             if not self.matcher.find(sub, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0)):
-                # 等 0.7 秒再看一次，若仍无 Attack 且仍无变化，尝试点默认目标（2号位）
-                time.sleep(0.7)
+                time.sleep(1.0)
                 sub2 = self.wda.screenshot()
                 if not self.matcher.find(sub2, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0)):
-                    self.wda.tap_norm(*config.DEFAULT_SKILL_TARGET_POS)
-                    time.sleep(0.4)
+                    import numpy as np
+
+                    diff = float(np.abs(sub2.astype("int16") - sub.astype("int16")).mean())
+                    has_x = bool(self.matcher.find(sub2, "close_btn", config.MATCH_THRESHOLD))
+                    if has_x and diff < 4.5:
+                        self.log("  检测到单体技能“选择对象”弹窗 -> 点选默认目标 (2号位)")
+                        self.wda.tap_norm(*config.DEFAULT_SKILL_TARGET_POS)
+                        time.sleep(0.6)
 
             cast_count += 1
-            # 4) 等待本技能动画播完（Attack 重新出现）再判断下一个技能
-            ok, next_screen = self._wait_attack_ready(timeout_sec=4.5)
+            cast_icons.append(icon)
+            # 6) 等待本技能动画播完（Attack 重新出现）并额外稳停 0.45 秒再点下一个技能
+            ok, next_screen = self._wait_attack_ready(timeout_sec=5.0)
+            if ok:
+                time.sleep(0.45)
+                next_screen = self.wda.screenshot()
             if next_screen is not None:
                 cur_screen = next_screen
             if not ok:
@@ -152,16 +201,18 @@ class FGOStoryBot:
             self.turn_counter = 0
             return
 
-        # 1. 根据己方存活从者血量动态决定是否放技能（高血量直接跳过技能平A速推，任一存活从者低于阈值才放技能）
+        # 1. 每回合自动扫描 9 个技能格：
+        #    - 进攻/增益类技能：开场即放、CD 好了即放、阵亡换新角色上场后自动放（重复图标只放第 1 个）
+        #    - 保命/治疗/解弱/盾牌/回避/无敌技能：仅当任意存活从者血量 < SKILL_HP_TRIGGER 时解锁释放
         if config.USE_SKILLS:
             hp_ratios = read_servant_hp_ratios(screen, config.SERVANT_HP_BARS)
             hp_str = " / ".join(f"{r * 100:.0f}%" for r in hp_ratios)
-            need_skill = any(0.03 < r < config.SKILL_HP_TRIGGER for r in hp_ratios)
-            if need_skill:
-                self.log(f"己方血量 [{hp_str}] -> 有从者低于 {config.SKILL_HP_TRIGGER*100:.0f}%，触发放技能")
-                screen = self._cast_ready_skills(screen)
+            low_hp = any(0.03 < r < config.SKILL_HP_TRIGGER for r in hp_ratios)
+            if low_hp:
+                self.log(f"己方血量 [{hp_str}] -> 有从者低于 {config.SKILL_HP_TRIGGER*100:.0f}%，解锁保命/治疗技能！")
             else:
-                self.log(f"己方血量健康 [{hp_str}] -> 跳过技能，直接攻击")
+                self.log(f"己方血量 [{hp_str}] -> 仅释放非重复进攻/增益技能（保命/治疗技能保留）")
+            screen = self._cast_ready_skills(screen, allow_defensive=low_hp)
 
         # 2. 点击 Attack 进入选卡界面
         m_atk = self.matcher.find(screen, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0))
@@ -290,19 +341,21 @@ class FGOStoryBot:
             self._tap_match(m_start, 2.0)
             return True
 
-        # 6. 助战选择界面
+        # 6. 助战选择界面（用 RapidOCR 读取可见助战等级，自动选择等级最高的一位）
         m_sup = self.matcher.find(screen, "support_header", th, roi_norm=(0.0, 0.05, 1.0, 0.32))
         if m_sup:
             self.unknown_streak = 0
             self.in_battle = False
-            # 如果有强制 NPC 助战标识优先点 NPC，否则直接选列表首位
-            m_npc = self.matcher.find(screen, "support_npc", th)
-            if m_npc:
-                self._tap_match(m_npc, 1.2)
+            best_sup = pick_highest_level_support(screen, ocr_engine=self.matcher.get_ocr_engine())
+            if best_sup:
+                sx, sy, lv = best_sup
+                self.log(f"检测到助战界面 -> 自动选择当前列表最高等级助战 (Lv.{lv}) ({sx}, {sy})")
+                self.wda.tap_px(sx, sy)
+                time.sleep(1.3)
             else:
-                self.log("检测到助战界面 -> 选择第一位助战")
+                self.log("检测到助战界面 -> 未读出等级，回退选择第一位助战")
                 self.wda.tap_norm(*config.POS_SUPPORT_FIRST)
-                time.sleep(1.2)
+                time.sleep(1.3)
             return True
 
         # 7. 结算 / 羁绊 / 战利品 / 好友申请结束 / 误触从者详情返回 / 关闭弹窗按钮

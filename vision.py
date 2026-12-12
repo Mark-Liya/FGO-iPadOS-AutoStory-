@@ -303,9 +303,9 @@ def is_np_bar_full(
 ) -> bool:
     """
     判断单个从者的底部 NP 充能条是否真正达到 100%+ 满充能：
-    - 兼容 100% 满充能时的金黄/亮白闪烁（低饱和高亮度 V >= 185 同样计入满亮，修复之前 S>75 误杀亮白满充能的问题）；
-    - 同时兼容 200%/300% 满充能的蓝/青色条；
-    - 要求 >= 99.0% 满亮且最右侧末端 3px 也必须亮起（V >= 145），精准排除 98%/99% 未满充能。
+    - 在 y-3..y+4 共 7px 垂直范围内按列取“任意行亮起”（解决 NP 条本身仅 3~4px 细导致平均占比偏低的问题）；
+    - 同时兼容 100% 金黄/亮白闪烁（V >= 180）与 200% 青蓝满充能；
+    - 要求内部 >= 98.5% 满亮且最右侧末端 4px 亮起，精准区分 98%/99% 与 100%+。
     """
     h, w = screen_bgr.shape[:2]
     x1_n, x2_n, y_n = bar
@@ -315,19 +315,19 @@ def is_np_bar_full(
     if x2 <= x1 + 10:
         return False
 
-    strip = screen_bgr[max(0, y - 2) : min(h, y + 3), x1:x2]
+    strip = screen_bgr[max(0, y - 3) : min(h, y + 4), x1:x2]
     if strip.size == 0:
         return False
     hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
 
-    # 整条高亮覆盖率 >= 99%（同时兼容 100% 金黄/亮白闪烁 和 200% 青蓝满充能）
-    filled_cols = (((hsv[:, :, 1] > 55) & (hsv[:, :, 2] > 100)) | (hsv[:, :, 2] >= 185)).mean(axis=0) > 0.5
-    if float(filled_cols.mean()) < 0.99:
+    # 每列只要有任意一行像素属于高亮充能条（金黄/青蓝/亮白闪烁）即视为该列已充能
+    col_bright = (((hsv[:, :, 1] > 55) & (hsv[:, :, 2] > 100)) | (hsv[:, :, 2] >= 180)).any(axis=0)
+    if float(col_bright.mean()) < 0.985:
         return False
 
-    # 最右侧 3px 末端也必须亮起（98%/99% NP 最右端为暗灰）
-    tip = hsv[:, -3:]
-    return float(tip[:, :, 2].mean()) >= 145.0
+    # 最右侧 4px 末端也必须至少有亮起像素（98%/99% NP 最右端为全暗）
+    tip_max_v = hsv[:, -4:, 2].max(axis=0)
+    return float(tip_max_v.mean()) >= 140.0
 
 
 def read_servant_np_percents_ocr(
@@ -395,15 +395,73 @@ def detect_ready_np_cards(
         if idx >= len(np_bars):
             continue
         ocr_v = ocr_vals[idx] if idx < len(ocr_vals) else None
-        if ocr_v is not None:
-            is_ready = ocr_v >= 100
+        bar_full = is_np_bar_full(attack_screen_bgr, np_bars[idx])
+        # 双重联合判定：
+        # 1) OCR 明确读出 >= 100 -> 必定就绪；
+        # 2) OCR 明确读出 85~99 -> 确认为 98%/99% 未满，不触发；
+        # 3) 其他情况（OCR 漏读或把 "100%" 误读成 "00"/"10"）只要底部 NP 充能条满亮 -> 照样触发！
+        if ocr_v is not None and ocr_v >= 100:
+            is_ready = True
+        elif ocr_v is not None and 85 <= ocr_v <= 99:
+            is_ready = False
         else:
-            is_ready = is_np_bar_full(attack_screen_bgr, np_bars[idx])
+            is_ready = bar_full
         if not is_ready:
             continue
         color = classify_command_card_color(card_screen_bgr, pos)
         ready.append((idx, color, pos))
     return ready, ocr_vals
+
+
+def pick_highest_level_support(
+    screen_bgr: np.ndarray,
+    ocr_engine=None,
+) -> Optional[Tuple[int, int, int]]:
+    """
+    在“助战选择”界面使用 RapidOCR 扫描左侧从者头像右上角的等级文本（如 等级110/110、等级90/90、等级26），
+    返回当前可见推荐列表中【角色等级最高】那一栏的点击坐标与等级: (click_x_px, click_y_px, max_level)。
+    若未识别到有效等级，返回 None（由调用方回退到默认第一位）。
+    """
+    import re
+
+    if ocr_engine is None:
+        return None
+
+    h, w = screen_bgr.shape[:2]
+    # 助战列表所有从者头像及其“等级XX”标签均位于左侧 x=3%~19%, y=28%~88% 竖条区域内
+    x1, x2 = int(w * 0.03), int(w * 0.19)
+    y1, y2 = int(h * 0.28), int(h * 0.88)
+    roi = screen_bgr[y1:y2, x1:x2]
+    if roi.size == 0:
+        return None
+
+    try:
+        res, _ = ocr_engine(roi)
+    except Exception:
+        return None
+
+    candidates: List[Tuple[int, int]] = []  # (level, global_y)
+    for box, text, _ in (res or []):
+        # 匹配 "等级110/110"、"等级90"、"120/120"、"Lv.100" 等格式，取斜杠前的当前等级
+        m = re.search(r"(?:等级|LV\.?|Lv\.?)?\s*(\d{1,3})(?:\s*/\s*\d{1,3})?", text)
+        if not m:
+            continue
+        lv = int(m.group(1))
+        if not (1 <= lv <= 120):
+            continue
+        cy = y1 + int(sum(p[1] for p in box) / 4)
+        candidates.append((lv, cy))
+
+    if not candidates:
+        return None
+
+    # 选等级最高的一栏；若等级相同优先选靠上的一栏
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    best_lv, best_y = candidates[0]
+    click_x = int(w * 0.50)
+    # “等级XX”位于头像顶部，向下偏移 6% 屏幕高度正好落在该助战整栏卡片正中
+    click_y = min(int(h * 0.87), best_y + int(h * 0.06))
+    return click_x, click_y, best_lv
 
 
 def cluster_cards_by_servant(
@@ -538,6 +596,69 @@ def is_skill_ready(screen_bgr: np.ndarray, norm_pos: Tuple[float, float]) -> boo
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     v = hsv[:, :, 2]
     return float(v.mean()) >= 115.0 and float(np.percentile(v, 85)) >= 175.0
+
+
+def extract_skill_icon(screen_bgr: np.ndarray, norm_pos: Tuple[float, float]) -> np.ndarray:
+    """裁剪指定技能格子的内部图标区域，用于重复技能去重与保命/治疗图标匹配。"""
+    h, w = screen_bgr.shape[:2]
+    cx, cy = int(w * norm_pos[0]), int(h * norm_pos[1])
+    r = max(24, int(min(w, h) * 0.028))
+    y1, y2 = max(0, cy - r), min(h, cy + r)
+    x1, x2 = max(0, cx - r), min(w, cx + r)
+    return screen_bgr[y1:y2, x1:x2]
+
+
+def _icon_feature_vec(icon_bgr: np.ndarray) -> np.ndarray:
+    if icon_bgr.size == 0:
+        return np.zeros(32 * 32 * 3, dtype=np.float32)
+    small = cv2.resize(icon_bgr, (32, 32)).astype(np.float32).reshape(-1)
+    small -= small.mean()
+    norm = float(np.linalg.norm(small))
+    return small / norm if norm > 1e-6 else small
+
+
+def are_skill_icons_duplicate(
+    icon_a: np.ndarray,
+    icon_b: np.ndarray,
+    sim_threshold: float = 0.90,
+) -> bool:
+    """判断两个技能图标是否为同款重复技能（如两名从者同时拥有领导力/魔放）。"""
+    fa = _icon_feature_vec(icon_a)
+    fb = _icon_feature_vec(icon_b)
+    return float(np.dot(fa, fb)) >= sim_threshold
+
+
+def load_skill_icon_dir(folder: Path) -> Dict[str, np.ndarray]:
+    icons: Dict[str, np.ndarray] = {}
+    if not folder.exists():
+        return icons
+    for p in sorted(folder.glob("*.png")):
+        data = np.fromfile(str(p), dtype=np.uint8)
+        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+        if img is not None:
+            icons[p.stem] = img
+    return icons
+
+
+def match_defensive_skill_icon(
+    icon_bgr: np.ndarray,
+    defensive_icons: Dict[str, np.ndarray],
+    threshold: float = 0.78,
+) -> Optional[str]:
+    """
+    判断某个技能图标是否属于保命/治疗/解除弱体/盾牌/回避/无敌黑名单。
+    命中返回模板名称，未命中返回 None。
+    """
+    if icon_bgr.size == 0 or not defensive_icons:
+        return None
+    ih, iw = icon_bgr.shape[:2]
+    for name, tpl in defensive_icons.items():
+        # 缩放到相同尺寸后用归一化相关系数对比（抗轻微裁剪尺寸差异）
+        tpl_resized = cv2.resize(tpl, (iw, ih))
+        res = cv2.matchTemplate(icon_bgr, tpl_resized, cv2.TM_CCOEFF_NORMED)
+        if float(res[0, 0]) >= threshold:
+            return name
+    return None
 
 
 def read_servant_hp_ratios(

@@ -51,11 +51,39 @@ def auto_detect_wda_bundle_id() -> str:
     return FALLBACK_BUNDLE_ID
 
 
+def ensure_developer_image_mounted() -> None:
+    """
+    先通过纯本地 USB 查询 mounter list（0.3 秒，不联网）。
+    如果 DeveloperDiskImage 已经挂载，直接跳过 auto-mount，避免联网访问 GitHub/Apple TSS 超时卡死。
+    """
+    py = sys.executable
+    try:
+        out = subprocess.check_output(
+            [py, "-m", "pymobiledevice3", "mounter", "list"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if '"IsMounted": true' in out or '"DeveloperDiskImage"' in out:
+            print("[WDA启动器] DeveloperDiskImage 已挂载，跳过联网挂载步骤。")
+            return
+    except Exception:
+        pass
+
+    print("[WDA启动器] 未检测到已挂载镜像，正在尝试 auto-mount（超时 25 秒）...")
+    try:
+        subprocess.run([py, "-m", "pymobiledevice3", "mounter", "auto-mount"], timeout=25)
+    except subprocess.TimeoutExpired:
+        print("[WDA启动器] auto-mount 联网超时，继续尝试直接启动 WDA（若失败请检查网络/代理）...")
+
+
 def main() -> None:
     if not GO_IOS_EXE.exists():
         raise FileNotFoundError(
             f"未找到 {GO_IOS_EXE}！请先从 https://github.com/danielpaulus/go-ios/releases 下载 go-ios-win.zip 并解压 ios.exe 到 go-ios/ 目录。"
         )
+
+    ensure_developer_image_mounted()
 
     if len(sys.argv) > 1 and sys.argv[1].strip():
         bundle_id = sys.argv[1].strip()
