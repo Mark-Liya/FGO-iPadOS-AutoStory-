@@ -88,6 +88,28 @@ class FGOStoryBot:
         self.wda.tap_px(*match.center_px)
         time.sleep(wait_sec)
 
+    def _tap_skill_target(self) -> None:
+        """
+        依次尝试点击“请选择对象”弹窗中的从者头像：
+        - 3人或1人在场时头像在正中 (0.50, 0.52)；
+        - 2人在场时头像自动居中排版在 (0.38, 0.52) 与 (0.62, 0.52)（正中 0.50 是空隙！）；
+        - 极少数不可选自身技能则继续尝试 (0.26, 0.52) / (0.74, 0.52)。
+        点到有效目标且“请选择对象”消失后立即停止。
+        """
+        candidates = [
+            config.DEFAULT_SKILL_TARGET_POS,
+            (0.38, 0.52),
+            (0.62, 0.52),
+            (0.26, 0.52),
+            (0.74, 0.52),
+        ]
+        for pos in candidates:
+            self.wda.tap_norm(*pos)
+            time.sleep(0.55)
+            cur = self.wda.screenshot()
+            if not self.matcher.find(cur, "skill_target", config.MATCH_THRESHOLD, roi_norm=(0.35, 0.22, 0.65, 0.42)):
+                return
+
     def _wait_attack_ready(self, timeout_sec: float = 4.5) -> tuple[bool, object]:
         """等待技能动画结束、右下角 Attack 按钮重新出现。"""
         deadline = time.time() + timeout_sec
@@ -163,20 +185,15 @@ class FGOStoryBot:
                     time.sleep(0.6)
                     break
 
-            # 5) 仅当确实弹出静止的“选择技能对象”弹窗时才点默认目标（2号位）：
-            #    普通技能播动画期间画面在动且没有 × 按钮，绝不盲点屏幕中部的从者立绘！
-            if not self.matcher.find(sub, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0)):
-                time.sleep(1.0)
+            # 5) 检测是否弹出单体技能的“请选择对象”窗口（用专属模板 skill_target 精准匹配，不再依赖 × 猜测）
+            m_target = self.matcher.find(sub, "skill_target", config.MATCH_THRESHOLD, roi_norm=(0.35, 0.22, 0.65, 0.42))
+            if not m_target and not self.matcher.find(sub, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0)):
+                time.sleep(0.6)
                 sub2 = self.wda.screenshot()
-                if not self.matcher.find(sub2, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0)):
-                    import numpy as np
-
-                    diff = float(np.abs(sub2.astype("int16") - sub.astype("int16")).mean())
-                    has_x = bool(self.matcher.find(sub2, "close_btn", config.MATCH_THRESHOLD))
-                    if has_x and diff < 4.5:
-                        self.log("  检测到单体技能“选择对象”弹窗 -> 点选默认目标 (2号位)")
-                        self.wda.tap_norm(*config.DEFAULT_SKILL_TARGET_POS)
-                        time.sleep(0.6)
+                m_target = self.matcher.find(sub2, "skill_target", config.MATCH_THRESHOLD, roi_norm=(0.35, 0.22, 0.65, 0.42))
+            if m_target:
+                self.log(f"  检测到单体技能 [请选择对象] (score={m_target.score:.2f}) -> 自动点选存活目标")
+                self._tap_skill_target()
 
             cast_count += 1
             cast_icons.append(icon)
@@ -332,6 +349,15 @@ class FGOStoryBot:
             time.sleep(1.0)
             return True
 
+        # 4.6 单体技能“请选择对象”弹窗兜底（防止直接停在该界面时卡住，自动兼容 1/2/3 人在场排版）
+        m_st = self.matcher.find(screen, "skill_target", th, roi_norm=(0.35, 0.22, 0.65, 0.42))
+        if m_st:
+            self.unknown_streak = 0
+            self.in_battle = True
+            self.log("检测到 [请选择对象] 弹窗 -> 自动点选存活目标")
+            self._tap_skill_target()
+            return True
+
         # 5. 编队确认界面（“开始任务”按钮）
         m_start = self.matcher.find(screen, "start_quest", th, roi_norm=(0.65, 0.60, 1.0, 1.0))
         if m_start:
@@ -358,10 +384,10 @@ class FGOStoryBot:
                 time.sleep(1.3)
             return True
 
-        # 7. 结算 / 羁绊 / 战利品 / 好友申请结束 / 误触从者详情返回 / 关闭弹窗按钮
+        # 7. 结算 / 羁绊 / 战利品 / 好友申请结束 / 误触从者详情返回 / 章节公告与普通弹窗关闭按钮
         m_next = self.matcher.find_any(
             screen,
-            ["skill_confirm", "battle_next", "friend_end", "profile_close", "battle_result", "confirm_yes", "close_btn"],
+            ["skill_confirm", "battle_next", "friend_end", "profile_close", "battle_result", "confirm_yes", "close_btn", "popup_close"],
             threshold=th,
         )
         if m_next:
