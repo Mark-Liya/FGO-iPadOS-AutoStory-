@@ -23,13 +23,17 @@ from vision import (
     choose_best_card_plan,
     classify_command_card_color,
     cluster_cards_by_servant,
+    detect_card_affinities,
     detect_ready_np_cards,
     extract_skill_icon,
     is_skill_ready,
     load_skill_icon_dir,
     match_defensive_skill_icon,
     pick_highest_level_support,
+    read_card_crit_rates_ocr,
+    read_max_enemy_hp_ocr,
     read_servant_hp_ratios,
+    read_servant_names_ocr,
 )
 from wda_client import WDAClient
 
@@ -59,6 +63,7 @@ class FGOStoryBot:
         self.turn_counter = 0
         self.unknown_streak = 0
         self.in_battle = False
+        self.known_empty_skill_slots: dict[int, object] = {}  # 记录本场战斗误触详情页的空技能槽图像特征
         self._last_tpl_check = time.time()
         self._last_tpl_count = len(self.matcher.templates) + len(self.defensive_skill_icons)
 
@@ -87,6 +92,64 @@ class FGOStoryBot:
         self.log(f"命中模板 [{match.name}] (score={match.score:.2f}) -> 点击 {match.center_px}")
         self.wda.tap_px(*match.center_px)
         time.sleep(wait_sec)
+
+    def _select_best_support(self, screen) -> None:
+        """
+        智能助战选择：
+        1. 若首页可见列表全是系统默认“客将从者 (NPC)”，或尚未出现高练度玩家助战（>= SUPPORT_MIN_PLAYER_LEVEL），
+           自动向下滑动助战列表（最多 SUPPORT_MAX_SCROLLS 次），直到找到高等级玩家助战或滑到底部；
+        2. 优先点击等级最高的玩家助战；若本关强制锁系统 NPC（滑不动且全是 NPC），则选等级最高的 NPC。
+        """
+        import numpy as np
+
+        ocr = self.matcher.get_ocr_engine()
+        cur = screen
+        for scroll_idx in range(config.SUPPORT_MAX_SCROLLS + 1):
+            best = pick_highest_level_support(cur, ocr_engine=ocr, prefer_player=config.SUPPORT_PREFER_PLAYER)
+            if best:
+                sx, sy, lv, is_npc = best
+                # 已经找到符合等级要求的玩家助战，或不需要优先玩家，或已达最大翻页次数 -> 直接点选
+                if (
+                    (not config.SUPPORT_PREFER_PLAYER)
+                    or ((not is_npc) and lv >= config.SUPPORT_MIN_PLAYER_LEVEL)
+                    or (scroll_idx >= config.SUPPORT_MAX_SCROLLS)
+                ):
+                    role_tag = "系统客将NPC" if is_npc else "玩家助战"
+                    self.log(f"检测到助战界面 -> 选择最优 [{role_tag}] (Lv.{lv}) ({sx}, {sy})")
+                    self.wda.tap_px(sx, sy)
+                    time.sleep(1.3)
+                    return
+                self.log(
+                    f"当前页最优为 [{'客将NPC' if is_npc else '玩家'} Lv.{lv}]，向下滑动寻找更高等级玩家助战 "
+                    f"({scroll_idx + 1}/{config.SUPPORT_MAX_SCROLLS})..."
+                )
+            else:
+                if scroll_idx >= config.SUPPORT_MAX_SCROLLS:
+                    break
+                self.log(f"当前页未读出有效助战等级，尝试向下滑动 ({scroll_idx + 1}/{config.SUPPORT_MAX_SCROLLS})...")
+
+            # 向下滑动助战列表
+            self.wda.swipe_norm(0.50, 0.78, 0.50, 0.35, duration_ms=420)
+            time.sleep(0.9)
+            nxt = self.wda.screenshot()
+            # 检测是否已滑到底部（例如强制锁 NPC 助战的关卡，列表滑不动）
+            diff = float(np.abs(nxt[int(nxt.shape[0]*0.30):int(nxt.shape[0]*0.88), :].astype("int16")
+                                - cur[int(cur.shape[0]*0.30):int(cur.shape[0]*0.88), :].astype("int16")).mean())
+            cur = nxt
+            if diff < 3.0:
+                self.log("助战列表已滑到底部（可能为强制客将关卡），直接从当前页择优选取")
+                best = pick_highest_level_support(cur, ocr_engine=ocr, prefer_player=config.SUPPORT_PREFER_PLAYER)
+                if best:
+                    sx, sy, lv, is_npc = best
+                    self.log(f"选择 [{'系统客将NPC' if is_npc else '玩家助战'}] (Lv.{lv}) ({sx}, {sy})")
+                    self.wda.tap_px(sx, sy)
+                    time.sleep(1.3)
+                    return
+                break
+
+        self.log("助战界面兜底 -> 选择第一位助战")
+        self.wda.tap_norm(*config.POS_SUPPORT_FIRST)
+        time.sleep(1.3)
 
     def _tap_skill_target(self) -> None:
         """
@@ -145,6 +208,12 @@ class FGOStoryBot:
 
             icon = extract_skill_icon(cur_screen, (rx, ry))
 
+            # 0) 若该槽位在本场战斗中曾误触角色详情（例如仅有 2 个技能的从者的第 3 槽），且画面特征未变，则直接跳过；
+            #    若该角色阵亡换上拥有 3 技能的新从者，画面特征变化后会自动恢复释放。
+            prev_empty = self.known_empty_skill_slots.get(idx)
+            if prev_empty is not None and are_skill_icons_duplicate(icon, prev_empty, sim_threshold=0.85):
+                continue
+
             # 1) 保命/治疗/解弱/盾牌/回避/无敌技能过滤：满血时不放，残血时解锁
             def_hit = match_defensive_skill_icon(
                 icon,
@@ -177,13 +246,20 @@ class FGOStoryBot:
                 time.sleep(0.8)
                 sub = self.wda.screenshot()
             else:
-                # 4) 没有“决定”按钮但出现了 ×，说明误触了角色详情弹窗 -> 关闭并中止本回合放技能
+                # 4) 没有“决定”按钮但出现了 ×，说明该位置没有技能（如仅 2 技能从者的第 3 槽），误触了角色详情弹窗
+                #    -> 关闭弹窗、记住该空槽特征，然后 continue 继续释放后面其他角色的技能（不再 break 中断！）
                 m_close = self.matcher.find(sub, "close_btn", config.MATCH_THRESHOLD)
                 if m_close:
-                    self.log("  检测到角色详情弹窗 -> 自动关闭")
+                    self.log(f"  技能槽 #{idx} 触发角色详情弹窗（无此技能）-> 关闭并继续释放后续角色技能")
+                    self.known_empty_skill_slots[idx] = icon
                     self.wda.tap_px(*m_close.center_px)
                     time.sleep(0.6)
-                    break
+                    ok, refreshed = self._wait_attack_ready(timeout_sec=3.0)
+                    if refreshed is not None:
+                        cur_screen = refreshed
+                    if not ok:
+                        break
+                    continue
 
             # 5) 检测是否弹出单体技能的“请选择对象”窗口（用专属模板 skill_target 精准匹配，不再依赖 × 猜测）
             m_target = self.matcher.find(sub, "skill_target", config.MATCH_THRESHOLD, roi_norm=(0.35, 0.22, 0.65, 0.42))
@@ -249,6 +325,39 @@ class FGOStoryBot:
             ocr_engine=self.matcher.get_ocr_engine(),
         )
         self.log("己方 NP 读数: " + " / ".join(f"{v}%" if v is not None else "未读出" for v in np_ocr_vals))
+
+        # 特殊从者宝具首位优先（如诸葛孔明：降防宝具永远排在第一位最先释放，再接其他宝具或指令卡）
+        if len(ready_nps) >= 2 and config.PRIORITY_FIRST_NP_SERVANTS:
+            servant_names = read_servant_names_ocr(
+                screen, config.SERVANT_NP_BARS, ocr_engine=self.matcher.get_ocr_engine()
+            )
+            def _np_priority(item):
+                slot_idx = item[0]
+                sname = servant_names[slot_idx] if slot_idx < len(servant_names) else ""
+                is_prio = any(kw in sname for kw in config.PRIORITY_FIRST_NP_SERVANTS)
+                return (0 if is_prio else 1, slot_idx)
+
+            ready_nps.sort(key=_np_priority)
+            first_slot = ready_nps[0][0]
+            first_name = servant_names[first_slot] if first_slot < len(servant_names) else ""
+            if any(kw in first_name for kw in config.PRIORITY_FIRST_NP_SERVANTS):
+                self.log(f"检测到优先首位宝具从者 [{first_name}] (位次#{first_slot + 1}) -> 排在第一个释放宝具！")
+
+        # 若有多名从者宝具同时就绪，检查场上敌方最高血量：低于阈值（默认 20,000）时仅放 1 个宝具，留着其余宝具打下波/Boss
+        if len(ready_nps) >= 2 and config.MULTI_NP_MIN_ENEMY_HP > 0:
+            max_enemy_hp = read_max_enemy_hp_ocr(screen, ocr_engine=self.matcher.get_ocr_engine())
+            if max_enemy_hp is not None and max_enemy_hp < config.MULTI_NP_MIN_ENEMY_HP:
+                self.log(
+                    f"场上敌方最高血量 {max_enemy_hp:,} < {config.MULTI_NP_MIN_ENEMY_HP:,} "
+                    f"-> 节省宝具，本回合仅释放 1 个宝具 (NP#{ready_nps[0][0] + 1})"
+                )
+                ready_nps = ready_nps[:1]
+            elif max_enemy_hp is not None:
+                self.log(
+                    f"场上敌方最高血量 {max_enemy_hp:,} >= {config.MULTI_NP_MIN_ENEMY_HP:,} "
+                    f"-> 正常全放全部 {len(ready_nps)} 个就绪宝具"
+                )
+
         ready_np_colors = [c for _, c, _ in ready_nps]
         if ready_nps:
             self.log("【优先释放宝具】检测到已就绪宝具: " + ", ".join(f"NP#{i+1}({c})" for i, c, _ in ready_nps))
@@ -258,11 +367,27 @@ class FGOStoryBot:
 
         bottom_colors = [classify_command_card_color(card_screen, pos) for pos in config.COMMAND_CARD_POSITIONS]
         bottom_groups = cluster_cards_by_servant(card_screen, config.COMMAND_CARD_POSITIONS)
-        chosen_indices, plan_tag = choose_best_card_plan(bottom_colors, bottom_groups, ready_np_colors)
+        bottom_affs = detect_card_affinities(card_screen, config.COMMAND_CARD_POSITIONS)
+        bottom_crits = read_card_crit_rates_ocr(
+            card_screen, config.COMMAND_CARD_POSITIONS, ocr_engine=self.matcher.get_ocr_engine()
+        )
+        chosen_indices, plan_tag = choose_best_card_plan(
+            bottom_colors,
+            bottom_groups,
+            ready_np_colors,
+            bottom_affinities=bottom_affs,
+            bottom_crits=bottom_crits,
+        )
 
+        aff_zh = {"weak": "克制", "normal": "普通", "resist": "抵抗"}
+        card_summary = ", ".join(
+            f"#{i+1}({bottom_colors[i]}/{aff_zh[bottom_affs[i]]}/{bottom_crits[i]}%)"
+            for i in range(len(bottom_colors))
+        )
+        self.log(f"底卡详情: {card_summary}")
         self.log(
-            f"底部卡色: {bottom_colors} | 策略 [{plan_tag}] -> 出牌: "
-            + ", ".join(f"#{i+1}({bottom_colors[i]})" for i in chosen_indices)
+            f"策略 [{plan_tag}] -> 出牌: "
+            + ", ".join(f"#{i+1}({bottom_colors[i]}/{aff_zh[bottom_affs[i]]}/{bottom_crits[i]}%)" for i in chosen_indices)
         )
         for idx in chosen_indices:
             self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[idx])
@@ -316,8 +441,16 @@ class FGOStoryBot:
                 self.log(f"[安全暂停] 未找到苹果模板 [{apple_tpl}]，脚本停止。")
                 return False
 
-        # 2. 剧情跳过确认弹窗（“跳过这段剧情吗 -> 是”）
-        m_skip_yes = self.matcher.find(screen, "skip_confirm", th)
+        # 2. 无战斗剧情节的“任务开始”弹窗（优先于 skip_confirm，限定右侧区域绝不误点左侧“取消”）
+        m_no_battle = self.matcher.find(screen, "no_battle_start", th, roi_norm=(0.50, 0.55, 0.90, 0.85))
+        if m_no_battle:
+            self.unknown_streak = 0
+            self.in_battle = False
+            self._tap_match(m_no_battle, 1.5)
+            return True
+
+        # 2.5 剧情跳过确认弹窗（“跳过这段剧情吗 -> 是”，严格限定右半屏 x>=0.50，绝不误匹配左侧“取消/否”白按钮！）
+        m_skip_yes = self.matcher.find(screen, "skip_confirm", th, roi_norm=(0.50, 0.50, 0.90, 0.90))
         if m_skip_yes:
             self.unknown_streak = 0
             self._tap_match(m_skip_yes, 1.0)
@@ -364,24 +497,16 @@ class FGOStoryBot:
             self.unknown_streak = 0
             self.turn_counter = 0
             self.in_battle = False
+            self.known_empty_skill_slots.clear()
             self._tap_match(m_start, 2.0)
             return True
 
-        # 6. 助战选择界面（用 RapidOCR 读取可见助战等级，自动选择等级最高的一位）
+        # 6. 助战选择界面（跳过系统客将 NPC，必要时自动下滑，选择高等级玩家助战）
         m_sup = self.matcher.find(screen, "support_header", th, roi_norm=(0.0, 0.05, 1.0, 0.32))
         if m_sup:
             self.unknown_streak = 0
             self.in_battle = False
-            best_sup = pick_highest_level_support(screen, ocr_engine=self.matcher.get_ocr_engine())
-            if best_sup:
-                sx, sy, lv = best_sup
-                self.log(f"检测到助战界面 -> 自动选择当前列表最高等级助战 (Lv.{lv}) ({sx}, {sy})")
-                self.wda.tap_px(sx, sy)
-                time.sleep(1.3)
-            else:
-                self.log("检测到助战界面 -> 未读出等级，回退选择第一位助战")
-                self.wda.tap_norm(*config.POS_SUPPORT_FIRST)
-                time.sleep(1.3)
+            self._select_best_support(screen)
             return True
 
         # 7. 结算 / 羁绊 / 战利品 / 好友申请结束 / 误触从者详情返回 / 章节公告与普通弹窗关闭按钮

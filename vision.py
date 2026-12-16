@@ -413,55 +413,161 @@ def detect_ready_np_cards(
     return ready, ocr_vals
 
 
-def pick_highest_level_support(
-    screen_bgr: np.ndarray,
+def read_max_enemy_hp_ocr(
+    attack_screen_bgr: np.ndarray,
     ocr_engine=None,
-) -> Optional[Tuple[int, int, int]]:
+) -> Optional[int]:
     """
-    在“助战选择”界面使用 RapidOCR 扫描左侧从者头像右上角的等级文本（如 等级110/110、等级90/90、等级26），
-    返回当前可见推荐列表中【角色等级最高】那一栏的点击坐标与等级: (click_x_px, click_y_px, max_level)。
-    若未识别到有效等级，返回 None（由调用方回退到默认第一位）。
+    使用 RapidOCR 一次性扫描画面左上方 3 名敌人的血量条区域（x=5%~59%, y=13.5%~18.5%），
+    返回当前场上敌方【最高血量值】（如 9087 / 26445 / 150000）。未读出返回 None。
     """
     import re
 
     if ocr_engine is None:
         return None
 
-    h, w = screen_bgr.shape[:2]
-    # 助战列表所有从者头像及其“等级XX”标签均位于左侧 x=3%~19%, y=28%~88% 竖条区域内
-    x1, x2 = int(w * 0.03), int(w * 0.19)
-    y1, y2 = int(h * 0.28), int(h * 0.88)
-    roi = screen_bgr[y1:y2, x1:x2]
+    h, w = attack_screen_bgr.shape[:2]
+    # 放宽右侧边界至 0.615、纵向至 0.125~0.195，避免 3 号位 Boss 的 6~7 位长血量（如 152,222）最右端被裁掉
+    x1, x2 = int(w * 0.05), int(w * 0.615)
+    y1, y2 = int(h * 0.125), int(h * 0.195)
+    roi = attack_screen_bgr[y1:y2, x1:x2]
     if roi.size == 0:
         return None
 
+    # 1.5 倍三次插值放大 + 黑边留白，显著降低 RapidOCR 把连续重复数字（如 152,222）吞成 15,222 的概率
+    upscaled = cv2.resize(roi, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+    padded = cv2.copyMakeBorder(upscaled, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(0, 0, 0))
     try:
-        res, _ = ocr_engine(roi)
+        res, _ = ocr_engine(padded)
     except Exception:
         return None
 
-    candidates: List[Tuple[int, int]] = []  # (level, global_y)
-    for box, text, _ in (res or []):
-        # 匹配 "等级110/110"、"等级90"、"120/120"、"Lv.100" 等格式，取斜杠前的当前等级
-        m = re.search(r"(?:等级|LV\.?|Lv\.?)?\s*(\d{1,3})(?:\s*/\s*\d{1,3})?", text)
-        if not m:
+    hps: List[int] = []
+    for _, text, _ in (res or []):
+        # 过滤掉“等级42”这类非血量文本
+        if "等级" in text or "LV" in text.upper():
             continue
-        lv = int(m.group(1))
-        if not (1 <= lv <= 120):
-            continue
-        cy = y1 + int(sum(p[1] for p in box) / 4)
-        candidates.append((lv, cy))
+        # FGO 血量带千位逗号（如 "9,087"、"26,445"），去掉逗号/小数点/空格后提取纯数字
+        cleaned = re.sub(r"[,\.\s]", "", text)
+        for m in re.findall(r"\d{3,7}", cleaned):
+            val = int(m)
+            if 100 <= val <= 5_000_000:
+                hps.append(val)
 
-    if not candidates:
+    return max(hps) if hps else None
+
+
+def read_servant_names_ocr(
+    attack_screen_bgr: np.ndarray,
+    np_bars: List[Tuple[float, float, float]],
+    ocr_engine=None,
+) -> List[str]:
+    """
+    使用 RapidOCR 读取底部 3 名从者的名称文本（位于每个从者 NP 条下方 y=86.8%~90.2%），
+    用于识别特定从者（如诸葛孔明）以调整宝具释放顺序。
+    """
+    names = [""] * len(np_bars)
+    if ocr_engine is None:
+        return names
+
+    h, w = attack_screen_bgr.shape[:2]
+    y1, y2 = int(h * 0.868), int(h * 0.904)
+    for idx, (x1_n, x2_n, _) in enumerate(np_bars):
+        # 名称位于每个从者血条/NP条正下方，略向左扩展以覆盖“等级XX 诸葛孔明”
+        x1 = max(0, int(w * (x1_n - 0.04)))
+        x2 = min(w, int(w * (x2_n + 0.015)))
+        crop = attack_screen_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        padded = cv2.copyMakeBorder(crop, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        try:
+            res, _ = ocr_engine(padded)
+            names[idx] = "".join(text for _, text, _ in (res or []))
+        except Exception:
+            pass
+    return names
+
+
+def scan_visible_supports(
+    screen_bgr: np.ndarray,
+    ocr_engine=None,
+) -> List[Tuple[bool, int, int, int]]:
+    """
+    扫描“助战选择”界面当前可见的 3 栏助战卡片，使用 RapidOCR 读取：
+    - 是否为系统默认客将从者 (is_npc: bool，检测“客将”/“NPC”字样)
+    - 从者等级 (lv: int, 1~120)
+    - 该栏卡片的点击中心坐标 (click_x, click_y)
+    返回 [(is_npc, lv, click_x, click_y), ...]
+    """
+    import re
+
+    if ocr_engine is None:
+        return []
+
+    h, w = screen_bgr.shape[:2]
+    # iPad Pro 11" (2388x1668) 助战列表可见 3 栏的大致纵向范围
+    row_bands = [
+        (0.30, 0.52),
+        (0.53, 0.75),
+        (0.76, 0.90),
+    ]
+    results: List[Tuple[bool, int, int, int]] = []
+    for y1_n, y2_n in row_bands:
+        y1, y2 = int(h * y1_n), int(h * y2_n)
+        # 左侧头像区（等级）+ 中左名称区（判断是否“客将从者”）
+        x1, x2 = int(w * 0.03), int(w * 0.44)
+        roi = screen_bgr[y1:y2, x1:x2]
+        if roi.size == 0:
+            continue
+        try:
+            res, _ = ocr_engine(roi)
+        except Exception:
+            continue
+
+        row_lv: Optional[int] = None
+        is_npc = False
+        for box, text, _ in (res or []):
+            if any(kw in text for kw in ("客将", "NPC", "npc")):
+                is_npc = True
+            # 等级标签位于左侧头像区（box 中心在 roi 左侧 40% 内）
+            bx_center = sum(p[0] for p in box) / 4.0
+            if bx_center <= (x2 - x1) * 0.42:
+                m = re.search(r"(?:等级|LV\.?|Lv\.?)?\s*(\d{1,3})(?:\s*/\s*\d{1,3})?", text)
+                if m:
+                    val = int(m.group(1))
+                    if 1 <= val <= 120:
+                        row_lv = val
+
+        if row_lv is not None:
+            click_x = int(w * 0.50)
+            click_y = (y1 + y2) // 2
+            results.append((is_npc, row_lv, click_x, click_y))
+
+    return results
+
+
+def pick_highest_level_support(
+    screen_bgr: np.ndarray,
+    ocr_engine=None,
+    prefer_player: bool = True,
+) -> Optional[Tuple[int, int, int, bool]]:
+    """
+    从当前可见助战列表中选出最优助战：
+    - prefer_player=True 时优先在玩家助战 (is_npc=False) 中选等级最高者；若全是 NPC 则选等级最高的 NPC。
+    返回: (click_x, click_y, level, is_npc) 或 None
+    """
+    rows = scan_visible_supports(screen_bgr, ocr_engine=ocr_engine)
+    if not rows:
         return None
-
-    # 选等级最高的一栏；若等级相同优先选靠上的一栏
-    candidates.sort(key=lambda item: (-item[0], item[1]))
-    best_lv, best_y = candidates[0]
-    click_x = int(w * 0.50)
-    # “等级XX”位于头像顶部，向下偏移 6% 屏幕高度正好落在该助战整栏卡片正中
-    click_y = min(int(h * 0.87), best_y + int(h * 0.06))
-    return click_x, click_y, best_lv
+    if prefer_player:
+        players = [r for r in rows if not r[0]]
+        pool = players if players else rows
+    else:
+        pool = rows
+    # 按等级降序，同等级优先靠上
+    pool.sort(key=lambda r: (-r[1], r[3]))
+    is_npc, lv, cx, cy = pool[0]
+    return cx, cy, lv, is_npc
 
 
 def cluster_cards_by_servant(
@@ -504,14 +610,102 @@ def cluster_cards_by_servant(
     return groups
 
 
+def detect_card_affinities(
+    card_screen_bgr: np.ndarray,
+    card_positions: List[Tuple[float, float]],
+) -> List[str]:
+    """
+    检测底部 5 张指令卡右上角的职阶相性标识：
+    - "weak"   (克制，红色向上三角 + 红底白字“克制”)
+    - "resist" (抵抗，蓝色向下三角 + 蓝底白字“抵抗”)
+    - "normal" (普通，无标识)
+    """
+    h, w = card_screen_bgr.shape[:2]
+    affinities: List[str] = []
+    for rx, ry in card_positions:
+        cx, cy = int(w * rx), int(h * ry)
+        # 标识位于每张指令卡的右上角（x: cx+2.5%..cx+8.0%, y: cy-17.5%..cy-11.5%）
+        x1 = max(0, cx + int(w * 0.025))
+        x2 = min(w, cx + int(w * 0.080))
+        y1 = max(0, cy - int(h * 0.175))
+        y2 = min(h, cy - int(h * 0.115))
+        patch = card_screen_bgr[y1:y2, x1:x2]
+        if patch.size == 0:
+            affinities.append("normal")
+            continue
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        sat_mask = (hsv[:, :, 1] >= 130) & (hsv[:, :, 2] >= 115)
+        if np.count_nonzero(sat_mask) < 40:
+            affinities.append("normal")
+            continue
+        hue = hsv[:, :, 0][sat_mask]
+        red_cnt = int(np.count_nonzero((hue <= 10) | (hue >= 168)))
+        blue_cnt = int(np.count_nonzero((hue >= 95) & (hue <= 132)))
+        if red_cnt >= 60 and red_cnt > blue_cnt * 1.5:
+            affinities.append("weak")
+        elif blue_cnt >= 60 and blue_cnt > red_cnt * 1.5:
+            affinities.append("resist")
+        else:
+            affinities.append("normal")
+    return affinities
+
+
+def read_card_crit_rates_ocr(
+    card_screen_bgr: np.ndarray,
+    card_positions: List[Tuple[float, float]],
+    ocr_engine=None,
+) -> List[int]:
+    """
+    使用单次 RapidOCR 扫描底部 5 张指令卡上方的暴击星概率条（如 20% / 50% / 100%），
+    按水平坐标就近分配给对应的 5 张指令卡，返回 [c1, c2, c3, c4, c5]（0~100）。
+    """
+    import re
+
+    rates = [0] * len(card_positions)
+    if ocr_engine is None:
+        return rates
+
+    h, w = card_screen_bgr.shape[:2]
+    x1, x2 = int(w * 0.02), int(w * 0.96)
+    y1, y2 = int(h * 0.485), int(h * 0.565)
+    strip = card_screen_bgr[y1:y2, x1:x2]
+    if strip.size == 0:
+        return rates
+
+    try:
+        res, _ = ocr_engine(strip)
+    except Exception:
+        return rates
+
+    card_xs = [int(w * rx) for rx, _ in card_positions]
+    for box, text, _ in (res or []):
+        if "%" not in text and "％" not in text:
+            continue
+        m = re.search(r"(\d{1,3})", text)
+        if not m:
+            continue
+        val = int(m.group(1))
+        if not (0 <= val <= 100):
+            continue
+        gx = x1 + int(sum(p[0] for p in box) / 4)
+        # 分配给水平距离最近的指令卡（允许误差在 10% 屏宽内）
+        nearest_idx = min(range(len(card_xs)), key=lambda i: abs(card_xs[i] - gx))
+        if abs(card_xs[nearest_idx] - gx) <= int(w * 0.10):
+            rates[nearest_idx] = max(rates[nearest_idx], val)
+    return rates
+
+
 def choose_best_card_plan(
     bottom_colors: List[str],
     bottom_groups: List[int],
     ready_np_colors: List[str],
+    bottom_affinities: Optional[List[str]] = None,
+    bottom_crits: Optional[List[int]] = None,
 ) -> Tuple[List[int], str]:
     """
-    综合考虑同色连携（红 > 蓝 > 绿）、三色不同（Mighty Chain）、同从者三卡（EX 第4段攻击）
-    以及已就绪宝具卡的颜色加成，选出最优的底部指令卡索引顺序。
+    综合考虑同色连携（红 > 蓝 > 绿）、三色不同（Mighty Chain）、同从者三卡（EX 第4段攻击）、
+    克制/抵抗相性（优先克制、避开抵抗）、暴击几率（优先高暴击）以及已就绪宝具卡的颜色加成，
+    选出最优的底部指令卡索引顺序。
 
     返回: (selected_bottom_indices_in_play_order, reason_str)
     """
@@ -522,8 +716,12 @@ def choose_best_card_plan(
     if need == 0:
         return [], "三宝具连发"
 
+    affs = bottom_affinities or ["normal"] * len(bottom_colors)
+    crits = bottom_crits or [0] * len(bottom_colors)
+
     color_val = {"buster": 9, "arts": 6, "quick": 3, "unknown": 0}
-    best_score = -1
+    aff_val = {"weak": 28, "normal": 0, "resist": -25}
+    best_score = -10**9
     best_combo: Tuple[int, ...] = tuple(range(need))
     best_tag = "普通选卡"
 
@@ -531,7 +729,7 @@ def choose_best_card_plan(
         all_colors = np_colors + [bottom_colors[i] for i in combo]
         cset = set(all_colors)
 
-        # 1. 同色 Chain / 三色 Mighty Chain 评分（红 > 蓝 > 绿 > 三色不同 > 杂色）
+        # 1. 同色 Chain / 三色 Mighty Chain 评分（三红 > 三蓝 > 三色不同 > 三绿 > 杂色）
         chain_score = 0
         tag = "杂色"
         if len(all_colors) == 3 and "unknown" not in cset:
@@ -539,10 +737,10 @@ def choose_best_card_plan(
                 chain_score, tag = 100, "三红Buster连携"
             elif cset == {"arts"}:
                 chain_score, tag = 85, "三蓝Arts连携"
-            elif cset == {"quick"}:
-                chain_score, tag = 75, "三绿Quick连携"
             elif cset == {"buster", "arts", "quick"}:
-                chain_score, tag = 65, "三色Mighty连携"
+                chain_score, tag = 75, "三色Mighty连携"
+            elif cset == {"quick"}:
+                chain_score, tag = 60, "三绿Quick连携"
 
         # 2. 同从者三张底部卡（触发 Brave Chain 额外第 4 段 EX 攻击）
         brave_score = 0
@@ -551,30 +749,35 @@ def choose_best_card_plan(
                 brave_score = 45
                 tag = f"{tag}+同从者EX4段" if tag != "杂色" else "同从者Brave连携(EX4段)"
 
-        # 3. 单卡颜色权重微调（红 > 蓝 > 绿）
+        # 3. 职阶克制（+28）/ 抵抗（-25）与暴击几率（0~100% -> 0~25分）加权
+        aff_score = sum(aff_val.get(affs[i], 0) for i in combo)
+        crit_score = sum(int(crits[i] * 0.25) for i in combo)
+
+        # 4. 单卡颜色权重微调（红 > 蓝 > 绿）
         indiv_score = sum(color_val.get(c, 0) for c in all_colors)
-        total = chain_score + brave_score + indiv_score
+        total = chain_score + brave_score + aff_score + crit_score + indiv_score
         if total > best_score:
             best_score = total
             best_combo = combo
             best_tag = tag
 
-    # 4. 决定这几张底部卡的出牌顺序
+    # 5. 决定这几张底部卡的出牌顺序
     chosen = list(best_combo)
     all_c = np_colors + [bottom_colors[i] for i in chosen]
     if set(all_c) == {"buster", "arts", "quick"}:
         # 三色 Mighty Chain 自动附带全部首卡加成，把红卡放最后享受最高第3张卡倍率 (Q -> A -> B)
         order_rank = {"quick": 0, "arts": 1, "buster": 2, "unknown": 3}
-        chosen.sort(key=lambda idx: order_rank.get(bottom_colors[idx], 3))
+        chosen.sort(key=lambda idx: (order_rank.get(bottom_colors[idx], 3), -crits[idx]))
     else:
-        # 其他情况把红卡放首张（吃红卡首卡增伤），若有多张红卡则首尾放红（如 红 -> 蓝/绿 -> 红）
+        # 其他情况把红卡放首张（吃红卡首卡增伤），若有多张红卡则首尾放红（高克制/高暴击放后手吃更高倍率）
         busters = [i for i in chosen if bottom_colors[i] == "buster"]
         others = [i for i in chosen if bottom_colors[i] != "buster"]
         if len(busters) >= 2 and others:
+            busters.sort(key=lambda idx: (aff_val.get(affs[idx], 0), crits[idx]))
             chosen = [busters[0]] + others + busters[1:]
         else:
             order_rank = {"buster": 0, "arts": 1, "quick": 2, "unknown": 3}
-            chosen.sort(key=lambda idx: order_rank.get(bottom_colors[idx], 3))
+            chosen.sort(key=lambda idx: (order_rank.get(bottom_colors[idx], 3), -aff_val.get(affs[idx], 0), -crits[idx]))
 
     return chosen, best_tag
 

@@ -39,12 +39,20 @@ def vp(x: float, y_16_9: float) -> tuple[float, float]:
     return (x, round(VP_Y_TOP + y_16_9 * VP_Y_HEIGHT, 4))
 
 
+# ================= 助战选择策略配置 =================
+SUPPORT_PREFER_PLAYER = True     # 优先选择玩家助战，跳过顶部的系统默认“客将从者 (NPC)”
+SUPPORT_MIN_PLAYER_LEVEL = 90    # 看到 >= 该等级的玩家助战时直接选最高级；否则向下翻页寻找更高等级玩家
+SUPPORT_MAX_SCROLLS = 3          # 助战列表最多向下滑动翻页次数（强制锁 NPC 助战滑不动时会自动停止并选 NPC）
+
 # ================= 战斗策略配置 =================
 USE_SKILLS = True              # 是否开启智能自动放技能（改 False 可完全关闭）
 SKILL_HP_TRIGGER = 0.70        # 任意存活从者血量低于该比例（默认 70%）时，解锁治疗/解弱/盾牌/回避/无敌等保命技能
 MAX_SKILLS_PER_TURN = 9        # 单回合放技能数量上限（9 表示不限制，非重复技能全放；CD 好了或换后备上场会自动继续放）
 SKILL_DUP_SIMILARITY = 0.90    # 技能图标余弦相似度 >= 该值视为重复技能（同回合只放第 1 个）
 DEFENSIVE_SKILL_THRESHOLD = 0.78  # 匹配 templates/defensive_skills/ 保命类技能图标的阈值
+MULTI_NP_MIN_ENEMY_HP = 20000  # 场上敌方最高血量低于该值（默认 20000）且有多名从者满宝具时，仅放 1 个宝具留给下波；>= 该值则全放
+# 宝具优先排在第一位释放的从者名称关键词（例如诸葛孔明宝具降防，满宝具时永远排在首位先放）
+PRIORITY_FIRST_NP_SERVANTS = ("孔明", "诸葛", "埃尔梅罗")
 
 # 己方 3 名从者血条的归一化采样位置 (x1, x2, y)（已按 iPad Pro 11" 实测精准校准）
 SERVANT_HP_BARS = [
