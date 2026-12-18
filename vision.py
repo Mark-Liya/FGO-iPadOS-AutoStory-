@@ -488,16 +488,58 @@ def read_servant_names_ocr(
     return names
 
 
+def _detect_support_class_affinity(screen_bgr: np.ndarray, portrait_top_y: int) -> Tuple[int, str]:
+    """
+    检测助战卡片左上角职阶图标旁的克制/被克箭头（基于从者“等级XX”标签的顶部 Y 坐标定位，抗滚动偏移）：
+    返回 (affinity_rank, label):
+      - 3: 仅橙红色向上箭头（克制）
+      - 2: 同时有橙红向上与蓝色向下，且橙红向上 >= 蓝色向下（偏克制，如狂阶/混职本）
+      - 1: 无标记（普通）
+      - 0: 仅蓝色向下箭头或蓝色向下 > 橙红向上（被克制）
+    """
+    h, w = screen_bgr.shape[:2]
+    # 橙红▲/蓝▼小箭头紧贴在从者头像最左上角职阶图标旁（x=2.6%~6.6%）
+    x1, x2 = int(w * 0.026), int(w * 0.066)
+    y1 = max(0, portrait_top_y - int(h * 0.018))
+    y2 = min(h, portrait_top_y + int(h * 0.028))
+    patch = screen_bgr[y1:y2, x1:x2]
+    if patch.size == 0:
+        return 1, "无标记"
+
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    sat_mask = (hsv[:, :, 1] >= 135) & (hsv[:, :, 2] >= 135)
+    if np.count_nonzero(sat_mask) < 18:
+        return 1, "无标记"
+
+    hue = hsv[:, :, 0][sat_mask]
+    # 橙红色向上箭头 (H <= 18 或 H >= 165)
+    up_cnt = int(np.count_nonzero((hue <= 18) | (hue >= 165)))
+    # 蓝色向下箭头 (H: 95 ~ 132)
+    down_cnt = int(np.count_nonzero((hue >= 95) & (hue <= 132)))
+
+    has_up = up_cnt >= 22
+    has_down = down_cnt >= 22
+    if has_up and not has_down:
+        return 3, "克制▲"
+    if has_up and has_down and up_cnt >= down_cnt:
+        return 2, "克制偏优▲≥▼"
+    if not has_up and not has_down:
+        return 1, "无标记"
+    return 0, "被克▼"
+
+
 def scan_visible_supports(
     screen_bgr: np.ndarray,
     ocr_engine=None,
-) -> List[Tuple[bool, int, int, int]]:
+) -> List[Tuple[bool, int, int, int, str, int, int]]:
     """
-    扫描“助战选择”界面当前可见的 3 栏助战卡片，使用 RapidOCR 读取：
+    扫描“助战选择”界面当前可见的 3 栏助战卡片，读取：
     - 是否为系统默认客将从者 (is_npc: bool，检测“客将”/“NPC”字样)
     - 从者等级 (lv: int, 1~120)
+    - 宝具等级 (np_lv: int, 1~5，读取“宝具 xxx 等级X”)
+    - 职阶克制等级 (affinity_rank: 3/2/1/0) 与中文标签 (aff_label)
     - 该栏卡片的点击中心坐标 (click_x, click_y)
-    返回 [(is_npc, lv, click_x, click_y), ...]
+    返回 [(is_npc, lv, np_lv, affinity_rank, aff_label, click_x, click_y), ...]
     """
     import re
 
@@ -505,17 +547,16 @@ def scan_visible_supports(
         return []
 
     h, w = screen_bgr.shape[:2]
-    # iPad Pro 11" (2388x1668) 助战列表可见 3 栏的大致纵向范围
     row_bands = [
-        (0.30, 0.52),
-        (0.53, 0.75),
-        (0.76, 0.90),
+        (0.29, 0.52),
+        (0.52, 0.75),
+        (0.75, 0.90),
     ]
-    results: List[Tuple[bool, int, int, int]] = []
+    results: List[Tuple[bool, int, int, int, str, int, int]] = []
     for y1_n, y2_n in row_bands:
         y1, y2 = int(h * y1_n), int(h * y2_n)
-        # 左侧头像区（等级）+ 中左名称区（判断是否“客将从者”）
-        x1, x2 = int(w * 0.03), int(w * 0.44)
+        # 放宽右侧至 x=66%，完整覆盖从者头像(等级)、名称(客将)与“宝具 xxx 等级X”
+        x1, x2 = int(w * 0.03), int(w * 0.66)
         roi = screen_bgr[y1:y2, x1:x2]
         if roi.size == 0:
             continue
@@ -524,24 +565,37 @@ def scan_visible_supports(
         except Exception:
             continue
 
+        roi_w = float(x2 - x1)
+        roi_h = float(y2 - y1)
         row_lv: Optional[int] = None
+        np_lv = 1
+        lv_top_y = y1 + int(h * 0.02)
         is_npc = False
         for box, text, _ in (res or []):
             if any(kw in text for kw in ("客将", "NPC", "npc")):
                 is_npc = True
-            # 等级标签位于左侧头像区（box 中心在 roi 左侧 40% 内）
             bx_center = sum(p[0] for p in box) / 4.0
-            if bx_center <= (x2 - x1) * 0.42:
+            by_center = sum(p[1] for p in box) / 4.0
+
+            # 1) 左侧头像区（全屏 x < 19%，即 roi_w 前 26%）读取从者等级（如 等级110/110）
+            if bx_center <= roi_w * 0.27:
                 m = re.search(r"(?:等级|LV\.?|Lv\.?)?\s*(\d{1,3})(?:\s*/\s*\d{1,3})?", text)
                 if m:
                     val = int(m.group(1))
                     if 1 <= val <= 120:
                         row_lv = val
+                        lv_top_y = y1 + int(min(p[1] for p in box))
+            # 2) 中部下半行（“宝具”行）读取宝具等级（如 等级5 / 等级3）
+            elif by_center >= roi_h * 0.48 or "宝具" in text:
+                m_np = re.search(r"(?:等级|LV\.?|Lv\.?)\s*([1-5])\b", text)
+                if m_np:
+                    np_lv = int(m_np.group(1))
 
         if row_lv is not None:
+            aff_rank, aff_label = _detect_support_class_affinity(screen_bgr, lv_top_y)
             click_x = int(w * 0.50)
-            click_y = (y1 + y2) // 2
-            results.append((is_npc, row_lv, click_x, click_y))
+            click_y = min(int(h * 0.87), lv_top_y + int(h * 0.07))
+            results.append((is_npc, row_lv, np_lv, aff_rank, aff_label, click_x, click_y))
 
     return results
 
@@ -550,24 +604,31 @@ def pick_highest_level_support(
     screen_bgr: np.ndarray,
     ocr_engine=None,
     prefer_player: bool = True,
-) -> Optional[Tuple[int, int, int, bool]]:
+    min_player_level: int = 100,
+    min_np_level: int = 3,
+) -> Optional[Tuple[int, int, int, int, bool, int, str]]:
     """
-    从当前可见助战列表中选出最优助战：
-    - prefer_player=True 时优先在玩家助战 (is_npc=False) 中选等级最高者；若全是 NPC 则选等级最高的 NPC。
-    返回: (click_x, click_y, level, is_npc) 或 None
+    从当前可见助战列表中按以下优先级选出最优助战：
+      1. 玩家助战优先于系统客将 NPC（当 prefer_player=True）；
+      2. 同时满足最低等级（lv >= min_player_level）与最低宝具等级（np_lv >= min_np_level）优先；
+      3. 职阶克制优先：仅橙红▲ (3) > 橙红▲≥蓝▼ (2) > 无标记 (1) > 蓝色▼ (0)；
+      4. 同克制档位下按宝具等级、从者等级降序。
+    返回: (click_x, click_y, level, np_level, is_npc, aff_rank, aff_label) 或 None
     """
     rows = scan_visible_supports(screen_bgr, ocr_engine=ocr_engine)
     if not rows:
         return None
-    if prefer_player:
-        players = [r for r in rows if not r[0]]
-        pool = players if players else rows
-    else:
-        pool = rows
-    # 按等级降序，同等级优先靠上
-    pool.sort(key=lambda r: (-r[1], r[3]))
-    is_npc, lv, cx, cy = pool[0]
-    return cx, cy, lv, is_npc
+
+    def _sort_key(r: Tuple[bool, int, int, int, str, int, int]):
+        is_npc, lv, np_lv, aff_rank, _, _, cy = r
+        npc_pen = 1 if (prefer_player and is_npc) else 0
+        qualified = (not is_npc) and (lv >= min_player_level) and (np_lv >= min_np_level)
+        qual_pen = 0 if qualified else 1
+        return (npc_pen, qual_pen, -aff_rank, -np_lv, -lv, cy)
+
+    rows.sort(key=_sort_key)
+    is_npc, lv, np_lv, aff_rank, aff_label, cx, cy = rows[0]
+    return cx, cy, lv, np_lv, is_npc, aff_rank, aff_label
 
 
 def cluster_cards_by_servant(

@@ -96,52 +96,80 @@ class FGOStoryBot:
     def _select_best_support(self, screen) -> None:
         """
         智能助战选择：
-        1. 若首页可见列表全是系统默认“客将从者 (NPC)”，或尚未出现高练度玩家助战（>= SUPPORT_MIN_PLAYER_LEVEL），
-           自动向下滑动助战列表（最多 SUPPORT_MAX_SCROLLS 次），直到找到高等级玩家助战或滑到底部；
-        2. 优先点击等级最高的玩家助战；若本关强制锁系统 NPC（滑不动且全是 NPC），则选等级最高的 NPC。
+        1. 除强制锁系统客将的关卡外，要求玩家助战等级 >= SUPPORT_MIN_PLAYER_LEVEL（默认 101，即严格高于 100 级）；
+        2. 职阶克制优先：仅橙红▲ (3) > 橙红▲≥蓝▼ (2) > 无标记 (1) > 蓝色▼ (0)；
+        3. 若当前页没有达标的克制玩家助战（或全是客将），自动向下翻页（最多 SUPPORT_MAX_SCROLLS 次）：
+           - 看到达标且克制（aff_rank >= 2）的玩家助战立即选定；
+           - 看到达标但无标记/被克的玩家助战会继续往下翻找克制（若翻到底没找到，则回到或选择当前最合适者）；
+           - 强制锁客将滑不动时自动停止并选克制最高/等级最高的客将。
         """
         import numpy as np
 
         ocr = self.matcher.get_ocr_engine()
         cur = screen
+        # 记录翻页前已看到的最优“无标记/被克但等级达标”玩家（仅在没翻到克制时用于提示）
         for scroll_idx in range(config.SUPPORT_MAX_SCROLLS + 1):
-            best = pick_highest_level_support(cur, ocr_engine=ocr, prefer_player=config.SUPPORT_PREFER_PLAYER)
+            best = pick_highest_level_support(
+                cur,
+                ocr_engine=ocr,
+                prefer_player=config.SUPPORT_PREFER_PLAYER,
+                min_player_level=config.SUPPORT_MIN_PLAYER_LEVEL,
+                min_np_level=config.SUPPORT_MIN_NP_LEVEL,
+            )
             if best:
-                sx, sy, lv, is_npc = best
-                # 已经找到符合等级要求的玩家助战，或不需要优先玩家，或已达最大翻页次数 -> 直接点选
+                sx, sy, lv, np_lv, is_npc, aff_rank, aff_label = best
+                is_qualified_player = (
+                    (not is_npc)
+                    and (lv >= config.SUPPORT_MIN_PLAYER_LEVEL)
+                    and (np_lv >= config.SUPPORT_MIN_NP_LEVEL)
+                )
+                # 立即选定的条件：
+                # - 已找到“等级 >= 100 且 宝具 >= 3宝 且 克制(▲ 或 ▲≥▼)”的玩家助战；或
+                # - 已达最大翻页次数
                 if (
                     (not config.SUPPORT_PREFER_PLAYER)
-                    or ((not is_npc) and lv >= config.SUPPORT_MIN_PLAYER_LEVEL)
+                    or (is_qualified_player and aff_rank >= 2)
                     or (scroll_idx >= config.SUPPORT_MAX_SCROLLS)
                 ):
                     role_tag = "系统客将NPC" if is_npc else "玩家助战"
-                    self.log(f"检测到助战界面 -> 选择最优 [{role_tag}] (Lv.{lv}) ({sx}, {sy})")
+                    self.log(f"检测到助战界面 -> 选择最优 [{role_tag}] Lv.{lv} {np_lv}宝 [{aff_label}] ({sx}, {sy})")
                     self.wda.tap_px(sx, sy)
                     time.sleep(1.3)
                     return
+
                 self.log(
-                    f"当前页最优为 [{'客将NPC' if is_npc else '玩家'} Lv.{lv}]，向下滑动寻找更高等级玩家助战 "
+                    f"当前页最优为 [{'客将NPC' if is_npc else '玩家'} Lv.{lv} {np_lv}宝 {aff_label}]，"
+                    f"继续下滑寻找 ≥{config.SUPPORT_MIN_PLAYER_LEVEL}级且≥{config.SUPPORT_MIN_NP_LEVEL}宝克制玩家助战 "
                     f"({scroll_idx + 1}/{config.SUPPORT_MAX_SCROLLS})..."
                 )
             else:
                 if scroll_idx >= config.SUPPORT_MAX_SCROLLS:
                     break
-                self.log(f"当前页未读出有效助战等级，尝试向下滑动 ({scroll_idx + 1}/{config.SUPPORT_MAX_SCROLLS})...")
+                self.log(f"当前页未读出有效助战，尝试向下滑动 ({scroll_idx + 1}/{config.SUPPORT_MAX_SCROLLS})...")
 
             # 向下滑动助战列表
-            self.wda.swipe_norm(0.50, 0.78, 0.50, 0.35, duration_ms=420)
+            self.wda.swipe_norm(0.50, 0.78, 0.50, 0.38, duration_ms=420)
             time.sleep(0.9)
             nxt = self.wda.screenshot()
-            # 检测是否已滑到底部（例如强制锁 NPC 助战的关卡，列表滑不动）
-            diff = float(np.abs(nxt[int(nxt.shape[0]*0.30):int(nxt.shape[0]*0.88), :].astype("int16")
-                                - cur[int(cur.shape[0]*0.30):int(cur.shape[0]*0.88), :].astype("int16")).mean())
+            diff = float(
+                np.abs(
+                    nxt[int(nxt.shape[0] * 0.30) : int(nxt.shape[0] * 0.88), :].astype("int16")
+                    - cur[int(cur.shape[0] * 0.30) : int(cur.shape[0] * 0.88), :].astype("int16")
+                ).mean()
+            )
             cur = nxt
             if diff < 3.0:
-                self.log("助战列表已滑到底部（可能为强制客将关卡），直接从当前页择优选取")
-                best = pick_highest_level_support(cur, ocr_engine=ocr, prefer_player=config.SUPPORT_PREFER_PLAYER)
+                self.log("助战列表已滑到底部（可能为强制客将关卡），直接从当前页按克制、宝具与等级择优")
+                best = pick_highest_level_support(
+                    cur,
+                    ocr_engine=ocr,
+                    prefer_player=config.SUPPORT_PREFER_PLAYER,
+                    min_player_level=config.SUPPORT_MIN_PLAYER_LEVEL,
+                    min_np_level=config.SUPPORT_MIN_NP_LEVEL,
+                )
                 if best:
-                    sx, sy, lv, is_npc = best
-                    self.log(f"选择 [{'系统客将NPC' if is_npc else '玩家助战'}] (Lv.{lv}) ({sx}, {sy})")
+                    sx, sy, lv, np_lv, is_npc, aff_rank, aff_label = best
+                    self.log(f"选择 [{'系统客将NPC' if is_npc else '玩家助战'}] Lv.{lv} {np_lv}宝 [{aff_label}] ({sx}, {sy})")
                     self.wda.tap_px(sx, sy)
                     time.sleep(1.3)
                     return

@@ -40,9 +40,10 @@ def vp(x: float, y_16_9: float) -> tuple[float, float]:
 
 
 # ================= 助战选择策略配置 =================
-SUPPORT_PREFER_PLAYER = True     # 优先选择玩家助战，跳过顶部的系统默认“客将从者 (NPC)”
-SUPPORT_MIN_PLAYER_LEVEL = 90    # 看到 >= 该等级的玩家助战时直接选最高级；否则向下翻页寻找更高等级玩家
-SUPPORT_MAX_SCROLLS = 3          # 助战列表最多向下滑动翻页次数（强制锁 NPC 助战滑不动时会自动停止并选 NPC）
+SUPPORT_PREFER_PLAYER = True      # 优先选择玩家助战，跳过顶部的系统默认“客将从者 (NPC)”
+SUPPORT_MIN_PLAYER_LEVEL = 100    # 玩家助战最低等级要求（>= 100 级）
+SUPPORT_MIN_NP_LEVEL = 3          # 玩家助战最低宝具等级要求（3 表示“宝具等级大于 2”，即 3~5 宝）
+SUPPORT_MAX_SCROLLS = 8           # 助战列表最多向下滑动翻页次数（滑到底或强制锁 NPC 时自动停止）
 
 # ================= 战斗策略配置 =================
 USE_SKILLS = True              # 是否开启智能自动放技能（改 False 可完全关闭）
