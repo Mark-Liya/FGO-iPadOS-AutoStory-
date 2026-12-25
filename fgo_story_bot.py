@@ -9,6 +9,7 @@ FGO B服 iPad 全自动推剧情主脚本
 from __future__ import annotations
 
 import ctypes
+import json
 import sys
 import time
 from datetime import datetime
@@ -24,8 +25,12 @@ from vision import (
     classify_command_card_color,
     cluster_cards_by_servant,
     detect_card_affinities,
+    detect_danger_dialog_ocr,
     detect_ready_np_cards,
     extract_skill_icon,
+    find_free_quest_card_ocr,
+    find_map_orange_badge,
+    is_on_singularity_map_ocr,
     is_skill_ready,
     load_skill_icon_dir,
     match_defensive_skill_icon,
@@ -34,6 +39,7 @@ from vision import (
     read_max_enemy_hp_ocr,
     read_servant_hp_ratios,
     read_servant_names_ocr,
+    verify_quest_card_ap_ocr,
 )
 from wda_client import WDAClient
 
@@ -63,9 +69,99 @@ class FGOStoryBot:
         self.turn_counter = 0
         self.unknown_streak = 0
         self.in_battle = False
+        self._recorded_battle_clear = False
         self.known_empty_skill_slots: dict[int, object] = {}  # 记录本场战斗误触详情页的空技能槽图像特征
+        self.non_zero_ap_streak = 0
+        self.map_drag_step = 0
+        self.lb7_layer_idx = 0
+        self.progress = self._load_progress()
         self._last_tpl_check = time.time()
         self._last_tpl_count = len(self.matcher.templates) + len(self.defensive_skill_icons)
+
+    def _load_progress(self) -> dict:
+        try:
+            if config.PROGRESS_FILE.exists():
+                return json.loads(config.PROGRESS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {"cleared_count": 0, "history": []}
+
+    def _record_clear(self, label: str) -> None:
+        self.progress["cleared_count"] = int(self.progress.get("cleared_count", 0)) + 1
+        hist = self.progress.setdefault("history", [])
+        hist.append({"time": datetime.now().isoformat(timespec="seconds"), "mode": config.BOT_MODE, "event": label})
+        # 仅保留最近 500 条记录，防止文件无限增长
+        if len(hist) > 500:
+            self.progress["history"] = hist[-500:]
+        try:
+            config.PROGRESS_FILE.write_text(json.dumps(self.progress, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _verify_zero_ap_before_entry(self, screen, center_px: Tuple[int, int], label: str) -> str:
+        """
+        0 AP 进本前硬核对：返回 "ok"（允许进本）/ "skip"（非 0 AP 跳过）/ "stop"（连续非 0 AP 硬暂停）。
+        """
+        if not config.REQUIRE_ZERO_AP:
+            return "ok"
+        ap_cost = verify_quest_card_ap_ocr(screen, center_px, ocr_engine=self.matcher.get_ocr_engine())
+        if ap_cost == 0:
+            self.non_zero_ap_streak = 0
+            self.log(f"[0 AP 核对通过] {label} 确认消耗 AP 0 -> 进本")
+            return "ok"
+        if ap_cost is not None and ap_cost > 0:
+            self.non_zero_ap_streak += 1
+            self.log(
+                f"[0 AP 防呆跳过] {label} 实际消耗 AP {ap_cost} != 0 "
+                f"({self.non_zero_ap_streak}/{config.MAX_NON_ZERO_AP_SKIPS})"
+            )
+            if self.non_zero_ap_streak >= config.MAX_NON_ZERO_AP_SKIPS:
+                self.log("[安全硬暂停] 连续遇到非 0 AP 关卡达到上限，脚本停止以防误耗体力！\a")
+                return "stop"
+            return "skip"
+        # 未读出 AP 数字时，保守视为跳过并计数，防止漏检消耗体力
+        self.non_zero_ap_streak += 1
+        self.log(f"[0 AP 防呆] 未能读出 {label} 的 AP 数值，保守跳过 ({self.non_zero_ap_streak}/{config.MAX_NON_ZERO_AP_SKIPS})")
+        if self.non_zero_ap_streak >= config.MAX_NON_ZERO_AP_SKIPS:
+            self.log("[安全硬暂停] 连续多次无法核对 0 AP，脚本暂停！\a")
+            return "stop"
+        return "skip"
+
+    def _explore_complex_map(self, screen) -> bool:
+        """
+        第 2 部复杂大地图寻路：当前视野未找到目标时，先确认处于大地图，
+        然后按 4 方向（左/右/上/下）拖拽探索；完整扫完一圈仍无目标时，若开启 LB7_AUTO_SWITCH_LAYER 则点击右侧切层栏。
+        返回 True 表示执行了探索动作。
+        """
+        if not config.MAP_AUTO_EXPLORE:
+            return False
+        if not is_on_singularity_map_ocr(screen, ocr_engine=self.matcher.get_ocr_engine()):
+            return False
+
+        # 4 方向拖拽探索向量 (rx1, ry1, rx2, ry2, 方向名)
+        directions = [
+            (0.72, 0.48, 0.28, 0.48, "向右探索地图"),
+            (0.28, 0.48, 0.72, 0.48, "向左探索地图"),
+            (0.50, 0.68, 0.50, 0.28, "向下探索地图"),
+            (0.50, 0.28, 0.50, 0.68, "向上探索地图"),
+        ]
+        if config.LB7_AUTO_SWITCH_LAYER and self.map_drag_step > 0 and self.map_drag_step % 4 == 0:
+            # 右侧多层快捷栏（如 LB7 黄金树海 9 层），依次点击不同层级槽位
+            layer_ys = [0.24, 0.36, 0.48, 0.60, 0.72]
+            ly = layer_ys[self.lb7_layer_idx % len(layer_ys)]
+            self.lb7_layer_idx += 1
+            self.map_drag_step += 1
+            self.log(f"[复杂地图寻路] 拖拽一圈未见目标 -> 尝试点击右侧切层快捷栏 (0.94, {ly:.2f})")
+            self.wda.tap_norm(0.94, ly)
+            time.sleep(1.3)
+            return True
+
+        rx1, ry1, rx2, ry2, desc = directions[self.map_drag_step % len(directions)]
+        self.map_drag_step += 1
+        self.log(f"[复杂地图寻路] 当前视野未见目标 -> {desc} (第 {self.map_drag_step} 步)")
+        self.wda.swipe_norm(rx1, ry1, rx2, ry2, duration_ms=450)
+        time.sleep(1.1)
+        return True
 
     def _maybe_reload_templates(self) -> None:
         now = time.time()
@@ -107,7 +203,7 @@ class FGOStoryBot:
 
         ocr = self.matcher.get_ocr_engine()
         cur = screen
-        # 记录翻页前已看到的最优“无标记/被克但等级达标”玩家（仅在没翻到克制时用于提示）
+        saw_qualified_non_weak_at_top = False
         for scroll_idx in range(config.SUPPORT_MAX_SCROLLS + 1):
             best = pick_highest_level_support(
                 cur,
@@ -123,12 +219,17 @@ class FGOStoryBot:
                     and (lv >= config.SUPPORT_MIN_PLAYER_LEVEL)
                     and (np_lv >= config.SUPPORT_MIN_NP_LEVEL)
                 )
+                if scroll_idx == 0 and is_qualified_player and aff_rank == 1:
+                    saw_qualified_non_weak_at_top = True
+
                 # 立即选定的条件：
                 # - 已找到“等级 >= 100 且 宝具 >= 3宝 且 克制(▲ 或 ▲≥▼)”的玩家助战；或
+                # - 已经翻了 4 页都没克制、且当前页就有达标的无标记玩家（避免翻到底部只剩低等级）；或
                 # - 已达最大翻页次数
                 if (
                     (not config.SUPPORT_PREFER_PLAYER)
                     or (is_qualified_player and aff_rank >= 2)
+                    or (is_qualified_player and aff_rank == 1 and scroll_idx >= 4)
                     or (scroll_idx >= config.SUPPORT_MAX_SCROLLS)
                 ):
                     role_tag = "系统客将NPC" if is_npc else "玩家助战"
@@ -167,6 +268,22 @@ class FGOStoryBot:
                     min_player_level=config.SUPPORT_MIN_PLAYER_LEVEL,
                     min_np_level=config.SUPPORT_MIN_NP_LEVEL,
                 )
+                # 若底部已无达标玩家，但顶部曾见过达标无标记大佬，滑回顶部再选
+                if saw_qualified_non_weak_at_top and (
+                    not best or best[4] or best[2] < config.SUPPORT_MIN_PLAYER_LEVEL
+                ):
+                    self.log("底部无达标助战 -> 快速滑回顶部选择先前见过的达标高练玩家")
+                    for _ in range(3):
+                        self.wda.swipe_norm(0.50, 0.35, 0.50, 0.82, duration_ms=300)
+                        time.sleep(0.5)
+                    cur = self.wda.screenshot()
+                    best = pick_highest_level_support(
+                        cur,
+                        ocr_engine=ocr,
+                        prefer_player=config.SUPPORT_PREFER_PLAYER,
+                        min_player_level=config.SUPPORT_MIN_PLAYER_LEVEL,
+                        min_np_level=config.SUPPORT_MIN_NP_LEVEL,
+                    )
                 if best:
                     sx, sy, lv, np_lv, is_npc, aff_rank, aff_label = best
                     self.log(f"选择 [{'系统客将NPC' if is_npc else '玩家助战'}] Lv.{lv} {np_lv}宝 [{aff_label}] ({sx}, {sy})")
@@ -266,8 +383,10 @@ class FGOStoryBot:
             time.sleep(0.75)
 
             sub = self.wda.screenshot()
-            # 3) 优先检查技能二次确认弹窗（“决定”按钮！必须先于 close_btn 检测，因为技能弹窗右上角也有 ×）
-            m_yes = self.matcher.find_any(sub, ["skill_confirm", "skip_confirm"], config.MATCH_THRESHOLD)
+            # 3) 优先检查技能二次确认弹窗（严格限定右半屏 x>=0.50，绝不误匹配左侧“取消”胶囊按钮！）
+            m_yes = self.matcher.find(sub, "skill_confirm", config.MATCH_THRESHOLD, roi_norm=(0.50, 0.45, 0.90, 0.75))
+            if not m_yes:
+                m_yes = self.matcher.find(sub, "skip_confirm", config.MATCH_THRESHOLD, roi_norm=(0.50, 0.50, 0.90, 0.90))
             if m_yes:
                 self.log(f"  检测到技能确认弹窗 [{m_yes.name}] -> 点击确认释放")
                 self.wda.tap_px(*m_yes.center_px)
@@ -335,16 +454,26 @@ class FGOStoryBot:
                 self.log(f"己方血量 [{hp_str}] -> 仅释放非重复进攻/增益技能（保命/治疗技能保留）")
             screen = self._cast_ready_skills(screen, allow_defensive=low_hp)
 
-        # 2. 点击 Attack 进入选卡界面
-        m_atk = self.matcher.find(screen, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0))
-        if m_atk:
-            self.wda.tap_px(*m_atk.center_px)
-        else:
-            self.wda.tap_norm(*config.POS_ATTACK_BTN)
-        time.sleep(1.2)
+        # 2. 点击 Attack 进入选卡界面，并校验是否真正进入了选卡界面（检测到“◀返回”），防止漏点盲点角色立绘
+        card_screen = None
+        for attempt in range(2):
+            m_atk = self.matcher.find(screen, "attack", config.MATCH_THRESHOLD, roi_norm=(0.65, 0.55, 1.0, 1.0))
+            if m_atk:
+                self.wda.tap_px(*m_atk.center_px)
+            else:
+                self.wda.tap_norm(*config.POS_ATTACK_BTN)
+            time.sleep(1.25)
+            cand = self.wda.screenshot()
+            if self.matcher.find(cand, "card_back", config.MATCH_THRESHOLD, roi_norm=(0.80, 0.75, 1.0, 1.0)):
+                card_screen = cand
+                break
+            if attempt == 0:
+                self.log("点击 Attack 后未检测到选卡界面，重试点击一次...")
+                screen = cand
 
-        # 3. 截屏识别上方就绪宝具（最高优先级：只要任一从者 NP >= 100% 就必定先放宝具，再选剩余底卡凑连携）
-        card_screen = self.wda.screenshot()
+        if card_screen is None:
+            self.log("[保护] 未成功进入选卡界面，放弃本轮盲点，等待下一轮状态检测")
+            return
         ready_nps, np_ocr_vals = detect_ready_np_cards(
             screen,
             card_screen,
@@ -393,41 +522,54 @@ class FGOStoryBot:
                 self.wda.tap_norm(*np_pos)
                 time.sleep(0.45)
 
-        bottom_colors = [classify_command_card_color(card_screen, pos) for pos in config.COMMAND_CARD_POSITIONS]
-        bottom_groups = cluster_cards_by_servant(card_screen, config.COMMAND_CARD_POSITIONS)
-        bottom_affs = detect_card_affinities(card_screen, config.COMMAND_CARD_POSITIONS)
-        bottom_crits = read_card_crit_rates_ocr(
-            card_screen, config.COMMAND_CARD_POSITIONS, ocr_engine=self.matcher.get_ocr_engine()
-        )
-        chosen_indices, plan_tag = choose_best_card_plan(
-            bottom_colors,
-            bottom_groups,
-            ready_np_colors,
-            bottom_affinities=bottom_affs,
-            bottom_crits=bottom_crits,
-        )
+        chosen_indices: List[int] = []
+        bottom_colors: List[str] = []
+        bottom_affs: List[str] = []
+        bottom_crits: List[int] = []
 
-        aff_zh = {"weak": "克制", "normal": "普通", "resist": "抵抗"}
-        card_summary = ", ".join(
-            f"#{i+1}({bottom_colors[i]}/{aff_zh[bottom_affs[i]]}/{bottom_crits[i]}%)"
-            for i in range(len(bottom_colors))
-        )
-        self.log(f"底卡详情: {card_summary}")
-        self.log(
-            f"策略 [{plan_tag}] -> 出牌: "
-            + ", ".join(f"#{i+1}({bottom_colors[i]}/{aff_zh[bottom_affs[i]]}/{bottom_crits[i]}%)" for i in chosen_indices)
-        )
-        for idx in chosen_indices:
-            self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[idx])
-            time.sleep(0.48)
+        # 若已放满 3 张宝具则无需再跑底卡识别与 OCR，节省 CPU
+        if len(ready_nps) < 3:
+            bottom_colors = [classify_command_card_color(card_screen, pos) for pos in config.COMMAND_CARD_POSITIONS]
+            bottom_groups = cluster_cards_by_servant(card_screen, config.COMMAND_CARD_POSITIONS)
+            bottom_affs = detect_card_affinities(card_screen, config.COMMAND_CARD_POSITIONS)
+            bottom_crits = read_card_crit_rates_ocr(
+                card_screen, config.COMMAND_CARD_POSITIONS, ocr_engine=self.matcher.get_ocr_engine()
+            )
+            chosen_indices, plan_tag = choose_best_card_plan(
+                bottom_colors,
+                bottom_groups,
+                ready_np_colors,
+                bottom_affinities=bottom_affs,
+                bottom_crits=bottom_crits,
+            )
 
-        # 兜底检查：若 0.8s 后仍停在选卡界面（例如某张宝具未触发导致只选了 2 张），自动补点一张未选的底卡
+            aff_zh = {"weak": "克制", "normal": "普通", "resist": "抵抗"}
+            card_summary = ", ".join(
+                f"#{i+1}({bottom_colors[i]}/{aff_zh[bottom_affs[i]]}/{bottom_crits[i]}%)"
+                for i in range(len(bottom_colors))
+            )
+            self.log(f"底卡详情: {card_summary}")
+            self.log(
+                f"策略 [{plan_tag}] -> 出牌: "
+                + ", ".join(f"#{i+1}({bottom_colors[i]}/{aff_zh[bottom_affs[i]]}/{bottom_crits[i]}%)" for i in chosen_indices)
+            )
+            for idx in chosen_indices:
+                self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[idx])
+                time.sleep(0.48)
+
+        # 兜底检查：若 0.8s 后仍停在选卡界面（例如某张宝具未触发导致只选了 2 张），按克制/暴击/卡色优先级自动补点未选底卡
         time.sleep(0.8)
         check_img = self.wda.screenshot()
         if self.matcher.find(check_img, "card_back", config.MATCH_THRESHOLD, roi_norm=(0.80, 0.75, 1.0, 1.0)):
             remaining = [i for i in range(len(config.COMMAND_CARD_POSITIONS)) if i not in chosen_indices]
+            if bottom_colors and bottom_affs and bottom_crits:
+                aff_rank = {"weak": 2, "normal": 1, "resist": 0}
+                col_rank = {"buster": 3, "arts": 2, "quick": 1, "unknown": 0}
+                remaining.sort(
+                    key=lambda i: (-aff_rank.get(bottom_affs[i], 1), -bottom_crits[i], -col_rank.get(bottom_colors[i], 0))
+                )
             for extra_idx in remaining:
-                self.log(f"选卡尚未满 3 张 -> 自动补点底卡 #{extra_idx + 1}")
+                self.log(f"选卡尚未满 3 张 -> 按优先级自动补点底卡 #{extra_idx + 1}")
                 self.wda.tap_norm(*config.COMMAND_CARD_POSITIONS[extra_idx])
                 time.sleep(0.5)
                 if not self.matcher.find(
@@ -497,6 +639,7 @@ class FGOStoryBot:
         if m_atk:
             self.unknown_streak = 0
             self.in_battle = True
+            self._recorded_battle_clear = False
             self._do_battle_turn(screen)
             return True
 
@@ -548,51 +691,117 @@ class FGOStoryBot:
             if m_next.name != "close_btn":
                 self.turn_counter = 0
                 self.in_battle = False
+            if m_next.name == "battle_next" and not self._recorded_battle_clear:
+                self._recorded_battle_clear = True
+                self._record_clear("battle_clear")
             self._tap_match(m_next, 0.8)
             return True
 
-        # 8. 右侧主线关卡卡片（必须在地图 map_arrow 之前检测！因为主线卡片上也有“下一个”，先点它直接进本）
-        m_mq = self.matcher.find(screen, "main_quest_card", th, roi_norm=(0.45, 0.15, 1.0, 0.85))
-        if m_mq:
-            self.unknown_streak = 0
-            self.turn_counter = 0
-            self.in_battle = False
-            self._tap_match(m_mq, 1.5)
-            return True
+        # 8. 右侧主线 / 自由关卡卡片（必须在地图 map_arrow 之前检测！因为主线卡片上也有“下一个”）
+        if config.BOT_MODE in ("main", "both"):
+            m_mq = self.matcher.find(screen, "main_quest_card", th, roi_norm=(0.45, 0.15, 1.0, 0.85))
+            if m_mq:
+                self.unknown_streak = 0
+                self.turn_counter = 0
+                self.in_battle = False
+                self.map_drag_step = 0
+                ap_state = self._verify_zero_ap_before_entry(screen, m_mq.center_px, "主线关卡")
+                if ap_state == "stop":
+                    return False
+                if ap_state == "ok":
+                    self._tap_match(m_mq, 1.5)
+                else:
+                    # 非 0 AP 跳过：点左上角返回地图
+                    self.wda.tap_norm(0.07, 0.14)
+                    time.sleep(1.0)
+                return True
+
+        if config.BOT_MODE in ("free", "both"):
+            fq = find_free_quest_card_ocr(screen, ocr_engine=self.matcher.get_ocr_engine())
+            if fq:
+                fx, fy, ftext, fap = fq
+                self.unknown_streak = 0
+                self.turn_counter = 0
+                self.in_battle = False
+                self.map_drag_step = 0
+                ap_state = self._verify_zero_ap_before_entry(screen, (fx, fy), f"自由本[{ftext}]")
+                if ap_state == "stop":
+                    return False
+                if ap_state == "ok":
+                    self.log(f"命中自由关卡 [{ftext}] (AP={fap}) -> 点击进本 ({fx}, {fy})")
+                    self.wda.tap_px(fx, fy)
+                    time.sleep(1.5)
+                else:
+                    self.wda.tap_norm(0.07, 0.14)
+                    time.sleep(1.0)
+                return True
 
         # 8.5 地图主线节点（三通道：RGB -> 金橙笔画多尺度 -> RapidOCR 识字，定位“下一个”并点击下方城镇）
-        m_map = self.matcher.find_map_arrow(screen, "map_arrow", threshold=config.MAP_ARROW_THRESHOLD)
-        if not m_map:
-            m_map = self.matcher.find_any(
-                screen,
-                ["map_main", "map_new", "quest_section"],
-                threshold=config.MAP_ARROW_THRESHOLD,
-            )
-        if m_map:
-            self.unknown_streak = 0
-            self.turn_counter = 0
-            self.in_battle = False
-            cx, cy = m_map.center_px
-            if m_map.name == "map_arrow":
-                # 区分“管理室主界面特异点列表（左上角有 ◀通知）”与“特异点内部地图”
-                is_lobby = bool(self.matcher.find(screen, "lobby_notice", th, roi_norm=(0.0, 0.08, 0.20, 0.25)))
-                if is_lobby:
-                    # 主界面所有特异点横幅水平范围固定在 x = 51%~94%（偶/奇数章徽章在左右交替），直接点横幅水平正中 x = 73%
-                    target_x = int(screen.shape[1] * 0.73)
-                    target_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * 0.09))
-                    self.log(f"命中主界面特异点 [下一个] (score={m_map.score:.2f}) -> 点击当前章节横幅 ({target_x}, {target_y})")
-                    self.wda.tap_px(target_x, target_y)
+        if config.BOT_MODE in ("main", "both"):
+            m_map = self.matcher.find_map_arrow(screen, "map_arrow", threshold=config.MAP_ARROW_THRESHOLD)
+            if not m_map:
+                m_map = self.matcher.find_any(
+                    screen,
+                    ["map_main", "map_new", "quest_section"],
+                    threshold=config.MAP_ARROW_THRESHOLD,
+                )
+            if m_map:
+                self.unknown_streak = 0
+                self.turn_counter = 0
+                self.in_battle = False
+                self.map_drag_step = 0
+                cx, cy = m_map.center_px
+                if m_map.name == "map_arrow":
+                    # 区分“管理室主界面特异点列表（左上角有 ◀通知）”与“特异点内部地图”
+                    is_lobby = bool(self.matcher.find(screen, "lobby_notice", th, roi_norm=(0.0, 0.08, 0.20, 0.25)))
+                    if is_lobby:
+                        # 主界面所有特异点横幅水平范围固定在 x = 51%~94%（偶/奇数章徽章在左右交替），直接点横幅水平正中 x = 73%
+                        target_x = int(screen.shape[1] * 0.73)
+                        target_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * 0.09))
+                        self.log(f"命中主界面特异点 [下一个] (score={m_map.score:.2f}) -> 点击当前章节横幅 ({target_x}, {target_y})")
+                        self.wda.tap_px(target_x, target_y)
+                    else:
+                        town_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * config.MAP_TOWN_OFFSET_Y))
+                        self.log(f"命中地图 [下一个] (score={m_map.score:.2f}) -> 点击下方城镇 ({cx}, {town_y})")
+                        self.wda.tap_px(cx, town_y)
+                    time.sleep(1.3)
                 else:
-                    town_y = min(screen.shape[0] - 10, cy + int(screen.shape[0] * config.MAP_TOWN_OFFSET_Y))
-                    self.log(f"命中地图 [下一个] (score={m_map.score:.2f}) -> 点击下方城镇 ({cx}, {town_y})")
-                    self.wda.tap_px(cx, town_y)
-                time.sleep(1.3)
-            else:
-                self._tap_match(m_map, 1.2)
-            return True
+                    self._tap_match(m_map, 1.2)
+                return True
 
-        # 9. 未命中已知模板：可能处于加载、战斗动画、剧情对话选项、或结算动画中
+        # 8.6 自由本模式：地图上查找未首通城镇的橙色数字角标
+        if config.BOT_MODE in ("free", "both"):
+            is_lobby = bool(self.matcher.find(screen, "lobby_notice", th, roi_norm=(0.0, 0.08, 0.20, 0.25)))
+            if not is_lobby:
+                badge_pt = find_map_orange_badge(screen)
+                if badge_pt:
+                    self.unknown_streak = 0
+                    self.turn_counter = 0
+                    self.in_battle = False
+                    self.map_drag_step = 0
+                    self.log(f"命中未清自由本橙色角标 -> 点击城镇 {badge_pt}")
+                    self.wda.tap_px(*badge_pt)
+                    time.sleep(1.3)
+                    return True
+
+        # 9. 未命中已知模板：先做双层零消耗安全 OCR 扫描（降低宝具动画期间的 OCR 频次以大幅减少 CPU 波动）
         self.unknown_streak += 1
+        if config.HARD_BLOCK_SQ_AND_CS and self.unknown_streak >= 4 and self.unknown_streak % 4 == 0:
+            danger = detect_danger_dialog_ocr(screen, ocr_engine=self.matcher.get_ocr_engine())
+            if danger:
+                kind, txt = danger
+                if kind == "defeat_or_revive" and config.STOP_ON_DEFEAT:
+                    self.log(f"[安全硬暂停] OCR 检测到战败/撤退/令咒或圣晶石弹窗 [{txt}]，已锁死绝不消耗石头与令咒！\a")
+                    return False
+                if kind == "ap_recovery" and not config.AUTO_EAT_APPLE:
+                    self.log(f"[安全硬暂停] OCR 检测到行动力/AP 恢复弹窗 [{txt}]，已锁死绝不消耗苹果与圣晶石！\a")
+                    return False
+
+        # 若处于特异点/异闻带大地图但视野内无目标，自动 4 方向拖拽探索（及 LB7 切层）
+        if (not self.in_battle) and self.unknown_streak >= 3 and self.unknown_streak % 2 == 1:
+            if self._explore_complex_map(screen):
+                return True
+
         if self.unknown_streak % 3 == 0:
             self.log(f"画面过渡/对话中（连续 {self.unknown_streak} 次未命中模板）-> 轻点推进")
             # 战斗中绝不点屏幕正中（避免误触从者立绘弹出详情页），只点上方安全空白区

@@ -196,6 +196,15 @@ class WDAClient:
             json=payload,
             timeout=self.timeout,
         )
+        if resp.status_code == 404:
+            # Session 失效，重置后自动重试一次，防止翻页/拖拽地图时报错中断
+            self.session_id = None
+            sid = self.ensure_session()
+            resp = self.http.post(
+                f"{self.base_url}/session/{sid}/actions",
+                json=payload,
+                timeout=self.timeout,
+            )
         resp.raise_for_status()
 
     def wait_until_ready(self, retry_interval: float = 2.0, max_retries: int = 30) -> bool:

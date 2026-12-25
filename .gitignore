@@ -8,6 +8,7 @@ __pycache__/
 # Personal runtime screenshots & local overrides
 debug_shots/
 local_config.py
+progress.json
 .env
 
 # Third-party binaries / signed packages (download per README)

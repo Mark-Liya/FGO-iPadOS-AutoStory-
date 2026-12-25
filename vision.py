@@ -381,14 +381,14 @@ def detect_ready_np_cards(
     np_positions: List[Tuple[float, float]],
     np_bars: Optional[List[Tuple[float, float, float]]] = None,
     ocr_engine=None,
-) -> List[Tuple[int, str, Tuple[float, float]]]:
+) -> Tuple[List[Tuple[int, str, Tuple[float, float]]], List[Optional[int]]]:
     """
     在完全无遮挡的 Attack 主战斗界面上，结合“NP 充能条满亮 + RapidOCR 读出 >= 100%”双重判断
     上方宝具卡是否真正就绪；再从选卡界面读取对应宝具卡色。
-    返回 [(slot_idx, color, norm_pos), ...]
+    返回 ([(slot_idx, color, norm_pos), ...], ocr_vals)
     """
     if not np_bars:
-        return []
+        return [], []
     ocr_vals = read_servant_np_percents_ocr(attack_screen_bgr, np_bars, ocr_engine=ocr_engine)
     ready: List[Tuple[int, str, Tuple[float, float]]] = []
     for idx, pos in enumerate(np_positions):
@@ -825,12 +825,14 @@ def choose_best_card_plan(
     # 5. 决定这几张底部卡的出牌顺序
     chosen = list(best_combo)
     all_c = np_colors + [bottom_colors[i] for i in chosen]
-    if set(all_c) == {"buster", "arts", "quick"}:
-        # 三色 Mighty Chain 自动附带全部首卡加成，把红卡放最后享受最高第3张卡倍率 (Q -> A -> B)
-        order_rank = {"quick": 0, "arts": 1, "buster": 2, "unknown": 3}
-        chosen.sort(key=lambda idx: (order_rank.get(bottom_colors[idx], 3), -crits[idx]))
+    if set(all_c) == {"buster", "arts", "quick"} or len(np_colors) >= 1:
+        # 两种情况将高伤卡（红卡/高克制/高暴击）放末尾吃最高的第 3 卡位置倍率：
+        # 1) 三色 Mighty Chain 自动附带全首卡加成 (Q -> A -> B)；
+        # 2) 本回合已有宝具打头阵（首卡加成由宝具决定），后续平A按 Q -> A -> B 递增输出
+        order_rank = {"quick": 0, "arts": 1, "buster": 2, "unknown": -1}
+        chosen.sort(key=lambda idx: (order_rank.get(bottom_colors[idx], -1), aff_val.get(affs[idx], 0), crits[idx]))
     else:
-        # 其他情况把红卡放首张（吃红卡首卡增伤），若有多张红卡则首尾放红（高克制/高暴击放后手吃更高倍率）
+        # 纯平A回合把红卡放首张（吃红卡首卡增伤），若有多张红卡则首尾放红（高克制/高暴击放后手吃更高倍率）
         busters = [i for i in chosen if bottom_colors[i] == "buster"]
         others = [i for i in chosen if bottom_colors[i] != "buster"]
         if len(busters) >= 2 and others:
@@ -923,6 +925,169 @@ def match_defensive_skill_icon(
         if float(res[0, 0]) >= threshold:
             return name
     return None
+
+
+def detect_danger_dialog_ocr(
+    screen_bgr: np.ndarray,
+    ocr_engine=None,
+) -> Optional[Tuple[str, str]]:
+    """
+    双层零消耗安全防呆：使用 RapidOCR 检测画面中央是否出现战败续关、圣晶石/令咒消耗或 AP 恢复弹窗。
+    返回:
+      - ("defeat_or_revive", matched_text) : 战败/撤退/令咒复活/圣晶石复活
+      - ("ap_recovery", matched_text)      : 行动力不足/吃苹果/圣晶石回体
+      - None                               : 安全
+    """
+    if ocr_engine is None:
+        return None
+
+    h, w = screen_bgr.shape[:2]
+    roi = screen_bgr[int(h * 0.18) : int(h * 0.78), int(w * 0.18) : int(w * 0.82)]
+    if roi.size == 0:
+        return None
+    try:
+        res, _ = ocr_engine(roi)
+    except Exception:
+        return None
+
+    defeat_kws = ("撤退", "全军覆没", "战斗失败", "败北", "使用圣晶石", "消耗圣晶石", "使用令咒", "消耗令咒", "令咒复活", "灵脉石")
+    ap_kws = ("行动力不足", "AP不足", "恢复行动力", "行动力恢复", "黄金果实", "白银果实", "青铜果实", "黄金苹果", "白银苹果")
+
+    for _, text, _ in (res or []):
+        for kw in defeat_kws:
+            if kw in text:
+                return "defeat_or_revive", text
+        for kw in ap_kws:
+            if kw in text:
+                return "ap_recovery", text
+    return None
+
+
+def verify_quest_card_ap_ocr(
+    screen_bgr: np.ndarray,
+    card_center_px: Tuple[int, int],
+    ocr_engine=None,
+) -> Optional[int]:
+    """
+    0 AP 进本前硬核对：扫描目标关卡卡片附近的 AP 消耗数字（如 "AP 0" -> 0, "AP 21" -> 21）。
+    未读出返回 None。
+    """
+    import re
+
+    if ocr_engine is None:
+        return None
+
+    h, w = screen_bgr.shape[:2]
+    _, cy = card_center_px
+    x1, x2 = int(w * 0.56), int(w * 0.82)
+    y1 = max(0, cy - int(h * 0.05))
+    y2 = min(h, cy + int(h * 0.09))
+    roi = screen_bgr[y1:y2, x1:x2]
+    if roi.size == 0:
+        return None
+    padded = cv2.copyMakeBorder(roi, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    try:
+        res, _ = ocr_engine(padded)
+    except Exception:
+        return None
+
+    for _, text, _ in (res or []):
+        m = re.search(r"AP\s*[:：]?\s*(\d{1,3})", text, flags=re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def find_free_quest_card_ocr(
+    screen_bgr: np.ndarray,
+    ocr_engine=None,
+) -> Optional[Tuple[int, int, str, Optional[int]]]:
+    """
+    在右侧展开的关卡列表中，使用 RapidOCR 查找“Free Quest / 自由关卡”卡片。
+    返回: (click_x, click_y, card_text, ap_cost) 或 None
+    """
+    if ocr_engine is None:
+        return None
+
+    h, w = screen_bgr.shape[:2]
+    x1, x2 = int(w * 0.48), int(w * 0.94)
+    y1, y2 = int(h * 0.18), int(h * 0.84)
+    roi = screen_bgr[y1:y2, x1:x2]
+    if roi.size == 0:
+        return None
+    try:
+        res, _ = ocr_engine(roi)
+    except Exception:
+        return None
+
+    for box, text, _ in (res or []):
+        low = text.lower().replace(" ", "")
+        if "freequest" in low or "自由关卡" in text or ("free" in low and "quest" in low):
+            cx = x1 + int(sum(p[0] for p in box) / 4)
+            cy = y1 + int(sum(p[1] for p in box) / 4)
+            ap_cost = verify_quest_card_ap_ocr(screen_bgr, (cx, cy), ocr_engine=ocr_engine)
+            return cx, cy, text, ap_cost
+    return None
+
+
+def find_map_orange_badge(screen_bgr: np.ndarray) -> Optional[Tuple[int, int]]:
+    """
+    在特异点/异闻带地图视野内查找未首通自由本的亮橙色数字圆圈角标（排除底部礼盒/任务角标与顶栏），
+    返回对应城镇图标的点击坐标 (town_x, town_y)。
+    """
+    h, w = screen_bgr.shape[:2]
+    # 排除顶部标题栏 (y < 18%)、底部礼盒/任务/菜单栏 (y > 72%) 以及左右边缘
+    x1, x2 = int(w * 0.08), int(w * 0.90)
+    y1, y2 = int(h * 0.18), int(h * 0.72)
+    roi = screen_bgr[y1:y2, x1:x2]
+    if roi.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # 橙色未通角标圆圈：高饱和高亮度亮橙色 (H: 6~18, S >= 180, V >= 190)
+    mask = ((hsv[:, :, 0] >= 6) & (hsv[:, :, 0] <= 18) & (hsv[:, :, 1] >= 180) & (hsv[:, :, 2] >= 190)).astype(np.uint8) * 255
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_pt: Optional[Tuple[int, int]] = None
+    best_area = 0.0
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if not (1200 <= area <= 10000):
+            continue
+        peri = cv2.arcLength(cnt, True)
+        if peri <= 0:
+            continue
+        circularity = 4.0 * np.pi * area / (peri * peri)
+        if circularity < 0.58:
+            continue
+        if area > best_area:
+            best_area = area
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            # 橙色角标在城镇图标右上角，向左下微偏移命中城镇本体
+            town_x = x1 + bx + bw // 2 - int(w * 0.025)
+            town_y = y1 + by + bh // 2 + int(h * 0.035)
+            best_pt = (max(10, town_x), min(h - 10, town_y))
+    return best_pt
+
+
+def is_on_singularity_map_ocr(screen_bgr: np.ndarray, ocr_engine=None) -> bool:
+    """检查左上角按钮是否为“管理室 / HOME”，确认当前处于特异点或异闻带大地图。"""
+    if ocr_engine is None:
+        return False
+    h, w = screen_bgr.shape[:2]
+    roi = screen_bgr[int(h * 0.09) : int(h * 0.21), int(w * 0.005) : int(w * 0.16)]
+    if roi.size == 0:
+        return False
+    try:
+        res, _ = ocr_engine(roi)
+    except Exception:
+        return False
+    for _, text, _ in (res or []):
+        if "管理室" in text or "HOME" in text.upper():
+            return True
+    return False
 
 
 def read_servant_hp_ratios(

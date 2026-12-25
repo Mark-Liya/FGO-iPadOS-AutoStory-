@@ -70,9 +70,9 @@ def ensure_developer_image_mounted() -> None:
     except Exception:
         pass
 
-    print("[WDA启动器] 未检测到已挂载镜像，正在尝试 auto-mount（超时 25 秒）...")
+    print("[WDA启动器] 未检测到已挂载镜像，正在尝试 auto-mount（超时 90 秒）...")
     try:
-        subprocess.run([py, "-m", "pymobiledevice3", "mounter", "auto-mount"], timeout=25)
+        subprocess.run([py, "-m", "pymobiledevice3", "mounter", "auto-mount"], timeout=90)
     except subprocess.TimeoutExpired:
         print("[WDA启动器] auto-mount 联网超时，继续尝试直接启动 WDA（若失败请检查网络/代理）...")
 

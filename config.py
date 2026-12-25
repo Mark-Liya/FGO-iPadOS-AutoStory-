@@ -9,6 +9,13 @@ BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / "templates"
 DEFENSIVE_SKILL_DIR = TEMPLATE_DIR / "defensive_skills"
 DEBUG_DIR = BASE_DIR / "debug_shots"
+PROGRESS_FILE = BASE_DIR / "progress.json"
+
+# ================= 运行模式配置 =================
+# "main" : 仅推主线剧情（默认）
+# "free" : 仅清自由关卡（Free Quest 首通，自动找地图橙色未通角标与右侧 Free Quest 卡片）
+# "both" : 主线优先，当前地图无主线“下一个”时自动清自由本首通
+BOT_MODE = "main"
 
 # ================= WDA 连接配置 =================
 WDA_URL = "http://127.0.0.1:8100"
@@ -21,12 +28,19 @@ MAP_ARROW_THRESHOLD = 0.65     # 地图“下一个”标记阈值（背景多�
 SKIP_THRESHOLD = 0.68          # 半透明“跳过”按钮阈值
 SAVE_DEBUG_ON_UNKNOWN = False  # 未知画面时是否保存调试截图
 
-# ================= 推剧情安全保护配置 =================
+# ================= 双层零消耗与安全防呆配置 =================
+HARD_BLOCK_SQ_AND_CS = True    # 硬锁圣晶石/令咒/苹果：OCR 检测到战败复活、令咒/圣晶石消耗或 AP 恢复弹窗时立刻硬暂停
+REQUIRE_ZERO_AP = False        # 0 AP 活动专用：开启后进本前强制 OCR 核对画面为 AP 0；非 0 AP 自动跳过
+MAX_NON_ZERO_AP_SKIPS = 3      # 开启 REQUIRE_ZERO_AP 时，连续遇到非 0 AP 关卡达到该次数自动暂停防误耗
 AUTO_EAT_APPLE = False         # AP 不足时是否自动吃苹果（默认关闭，更安全）
 APPLE_TYPE = "silver"          # "golden" / "silver" / "bronze"
 MAX_TURNS_PER_BATTLE = 25      # 单场战斗超过该回合数则暂停并提醒人工介入
 STOP_ON_DEFEAT = True          # 检测到团灭/撤退界面时立即停止脚本
 CLICK_JITTER_PX = 5            # 点击坐标随机微调像素范围
+
+# ================= 第 2 部复杂地图寻路配置 =================
+MAP_AUTO_EXPLORE = True        # 在特异点/异闻带地图视野内找不到目标时，自动 4 方向拖拽探索大地图
+LB7_AUTO_SWITCH_LAYER = True   # 拖拽一整圈仍未找到目标时，尝试点击右侧快捷栏切换地图层级（如 LB7 黄金树海）
 
 # ================= iPad 16:9 视口坐标换算 =================
 # iPad Pro 11" (2388x1668) 中 FGO 有效画面位于 y = 9.7% ~ 90.3% 之间
